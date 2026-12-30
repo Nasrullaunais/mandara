@@ -140,13 +140,14 @@ pub(super) fn layout_for(
 }
 
 impl LockScreen {
-    pub(super) fn draw_design(
+    pub(super) fn draw_design_static(
         &mut self,
         info: &SurfaceInfo,
         pm: &mut PixmapMut<'_>,
-        now: Instant,
-        (lift, alpha, presence): (f32, f32, f32),
-    ) {
+        (lift, alpha): (f32, f32),
+        (time, ampm, date): (&str, Option<&str>, Option<&str>),
+        battery: Option<(u8, bool)>,
+    ) -> Option<super::LowerLayout> {
         let design = self.look.cfg.design;
         let tokens = design.tokens().expect("preset design");
         let p = self.palette.clone();
@@ -176,11 +177,10 @@ impl LockScreen {
             tabular: true,
             tracking: -0.01,
         };
-        let (time, ampm) = self.time_strings();
         let time = if let Some(ampm) = ampm {
             format!("{time} {ampm}")
         } else {
-            time
+            time.to_string()
         };
         let (_, line_h) = self.text.measure(&time, &font);
         let stacked = design == LockDesign::Ghostline && wide && !self.look.custom_time;
@@ -263,6 +263,7 @@ impl LockScreen {
             }
             self.draw_date(
                 pm,
+                date,
                 clock_x,
                 clock_y + clock_height + DATE_SIZE * unit + lift,
                 alpha,
@@ -319,7 +320,7 @@ impl LockScreen {
                 ..font
             };
             self.draw_clock_text(pm, &time, &vast, w / 2.0, h * HORIZON, p.on_surface, alpha * 0.075, false);
-            self.draw_date(pm, w / 2.0, PANEL_PAD * unit, alpha, unit);
+            self.draw_date(pm, date, w / 2.0, PANEL_PAD * unit, alpha, unit);
             self.draw_info(
                 pm,
                 w / 2.0,
@@ -330,13 +331,27 @@ impl LockScreen {
             );
         }
         if info.focused {
-            self.draw_lower(
-                info,
-                pm,
-                now,
-                (w, h, layout.cx, lift, alpha, presence, info.scale, unit),
-            );
-        } else if self.demo {
+            let lower = self.lower_layout(w, h, layout.cx, lift, info.scale, unit);
+            self.draw_lower_static(pm, &lower, alpha, battery);
+            Some(lower)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn draw_design(
+        &mut self,
+        info: &SurfaceInfo,
+        pm: &mut PixmapMut<'_>,
+        now: Instant,
+        (lift, alpha, presence): (f32, f32, f32),
+        clock_text: (&str, Option<&str>, Option<&str>),
+        battery: Option<(u8, bool)>,
+    ) {
+        if let Some(lower) = self.draw_design_static(info, pm, (lift, alpha), clock_text, battery) {
+            self.draw_lower_dynamic(pm, now, &lower, alpha, None);
+        }
+        if self.demo {
             paint::fade(pm, presence);
         }
     }

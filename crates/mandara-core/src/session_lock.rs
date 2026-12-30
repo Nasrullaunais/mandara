@@ -21,6 +21,7 @@
 //! Fractional scaling uses `wp_fractional_scale_v1` + `wp_viewporter` when
 //! available (crisp at 1.25× / 1.5×), else the integer buffer scale.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::sync::Arc;
@@ -104,6 +105,232 @@ pub enum DisplayPower {
     On,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DamageRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl DamageRect {
+    pub const EMPTY: Self = Self { x: 0, y: 0, width: 0, height: 0 };
+
+    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        if width == 0 || height == 0 {
+            Self::EMPTY
+        } else {
+            Self { x, y, width, height }
+        }
+    }
+
+    pub const fn full(width: u32, height: u32) -> Self {
+        Self::new(0, 0, width, height)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    pub fn clamp(self, max_w: u32, max_h: u32) -> Self {
+        if self.is_empty() || self.x >= max_w || self.y >= max_h {
+            return Self::EMPTY;
+        }
+        let x1 = self.x.saturating_add(self.width).min(max_w);
+        let y1 = self.y.saturating_add(self.height).min(max_h);
+        Self::new(self.x, self.y, x1.saturating_sub(self.x), y1.saturating_sub(self.y))
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return if other.is_empty() { Self::EMPTY } else { other };
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let x0 = self.x.min(other.x);
+        let y0 = self.y.min(other.y);
+        let x1 = self.x.saturating_add(self.width).max(other.x.saturating_add(other.width));
+        let y1 = self.y.saturating_add(self.height).max(other.y.saturating_add(other.height));
+        Self::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+    }
+
+    pub fn intersects(self, other: Self) -> bool {
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
+        let ax1 = self.x.saturating_add(self.width);
+        let ay1 = self.y.saturating_add(self.height);
+        let bx1 = other.x.saturating_add(other.width);
+        let by1 = other.y.saturating_add(other.height);
+        self.x < bx1 && other.x < ax1 && self.y < by1 && other.y < ay1
+    }
+
+    pub fn contains(self, other: Self) -> bool {
+        if other.is_empty() {
+            return true;
+        }
+        if self.is_empty() {
+            return false;
+        }
+        let ax1 = self.x.saturating_add(self.width);
+        let ay1 = self.y.saturating_add(self.height);
+        let bx1 = other.x.saturating_add(other.width);
+        let by1 = other.y.saturating_add(other.height);
+        self.x <= other.x && self.y <= other.y && bx1 <= ax1 && by1 <= ay1
+    }
+
+    pub const fn area(self) -> u64 {
+        self.width as u64 * self.height as u64
+    }
+
+    pub fn from_f32_bounds(x0: f32, y0: f32, x1: f32, y1: f32, max_w: u32, max_h: u32) -> Self {
+        if max_w == 0 || max_h == 0 || !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            return Self::EMPTY;
+        }
+        let left = (x0.floor().max(0.0) as u32).min(max_w);
+        let top = (y0.floor().max(0.0) as u32).min(max_h);
+        let right = (x1.ceil().max(0.0) as u32).min(max_w);
+        let bottom = (y1.ceil().max(0.0) as u32).min(max_h);
+        if right <= left || bottom <= top {
+            Self::EMPTY
+        } else {
+            Self::new(left, top, right - left, bottom - top)
+        }
+    }
+
+    pub fn to_wayland(self) -> Option<(i32, i32, i32, i32)> {
+        if self.is_empty() {
+            return None;
+        }
+        Some((
+            i32::try_from(self.x).ok()?,
+            i32::try_from(self.y).ok()?,
+            i32::try_from(self.width).ok()?,
+            i32::try_from(self.height).ok()?,
+        ))
+    }
+}
+
+pub const MAX_DAMAGE_RECTS: usize = 4;
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DamageList {
+    rects: [DamageRect; MAX_DAMAGE_RECTS],
+    len: u8,
+}
+
+impl DamageList {
+    pub const EMPTY: Self = Self {
+        rects: [DamageRect::EMPTY; MAX_DAMAGE_RECTS],
+        len: 0,
+    };
+
+    pub const fn full(width: u32, height: u32) -> Self {
+        Self::single(DamageRect::full(width, height))
+    }
+
+    pub const fn single(rect: DamageRect) -> Self {
+        if rect.is_empty() {
+            Self::EMPTY
+        } else {
+            let mut rects = [DamageRect::EMPTY; MAX_DAMAGE_RECTS];
+            rects[0] = rect;
+            Self { rects, len: 1 }
+        }
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_slice(&self) -> &[DamageRect] {
+        &self.rects[..self.len as usize]
+    }
+
+    fn swap_remove(&mut self, idx: usize) {
+        let last = self.len as usize - 1;
+        self.rects[idx] = self.rects[last];
+        self.rects[last] = DamageRect::EMPTY;
+        self.len -= 1;
+    }
+
+    pub fn push(&mut self, mut rect: DamageRect) {
+        if rect.is_empty() {
+            return;
+        }
+        if self.as_slice().iter().any(|existing| existing.contains(rect)) {
+            return;
+        }
+        while let Some(idx) = self
+            .as_slice()
+            .iter()
+            .position(|existing| existing.intersects(rect))
+        {
+            rect = rect.union(self.rects[idx]);
+            self.swap_remove(idx);
+        }
+        if (self.len as usize) < MAX_DAMAGE_RECTS {
+            self.rects[self.len as usize] = rect;
+            self.len += 1;
+            return;
+        }
+        let candidates = [self.rects[0], self.rects[1], self.rects[2], self.rects[3], rect];
+        let mut best: Option<(u64, u64, usize, usize)> = None;
+        for i in 0..candidates.len() {
+            for j in (i + 1)..candidates.len() {
+                let a = candidates[i];
+                let b = candidates[j];
+                let merged_area = a.union(b).area();
+                let waste = merged_area.saturating_sub(a.area().saturating_add(b.area()));
+                let key = (waste, merged_area, i, j);
+                if best.is_none_or(|current| key < current) {
+                    best = Some(key);
+                }
+            }
+        }
+        let (_, _, best_i, best_j) = best.expect("five candidates yield a merge pair");
+        let merged = candidates[best_i].union(candidates[best_j]);
+        *self = Self::EMPTY;
+        self.push(merged);
+        for (idx, candidate) in candidates.into_iter().enumerate() {
+            if idx != best_i && idx != best_j {
+                self.push(candidate);
+            }
+        }
+    }
+
+    pub fn extend(&mut self, other: &Self) {
+        for &rect in other.as_slice() {
+            self.push(rect);
+        }
+    }
+
+    pub fn clamp(&self, max_w: u32, max_h: u32) -> Self {
+        let mut out = Self::EMPTY;
+        for &rect in self.as_slice() {
+            out.push(rect.clamp(max_w, max_h));
+        }
+        out
+    }
+
+    pub fn contains_rect(&self, rect: DamageRect) -> bool {
+        rect.is_empty() || self.as_slice().iter().any(|existing| existing.contains(rect))
+    }
+
+    pub fn intersects_rect(&self, rect: DamageRect) -> bool {
+        !rect.is_empty() && self.as_slice().iter().any(|existing| existing.intersects(rect))
+    }
+
+    pub fn bounding_rect(&self) -> DamageRect {
+        self.as_slice().iter().copied().fold(DamageRect::EMPTY, DamageRect::union)
+    }
+
+    pub fn total_area(&self) -> u64 {
+        self.as_slice().iter().fold(0u64, |acc, r| acc.saturating_add(r.area()))
+    }
+}
+
 /// The lock screen's brain: input, animation and painting.
 pub trait LockApp {
     /// The compositor confirmed the lock (immediately in demo mode).
@@ -123,8 +350,21 @@ pub trait LockApp {
     fn update(&mut self, now: Instant) -> AppControl;
     /// Whether the surfaces must be repainted.
     fn needs_redraw(&self) -> bool;
+    fn surface_needs_redraw(&self, _surface: &SurfaceInfo) -> bool {
+        self.needs_redraw()
+    }
     /// Paints one surface (premultiplied RGBA, physical pixels).
     fn draw(&mut self, surface: &SurfaceInfo, pixmap: &mut tiny_skia::PixmapMut<'_>, now: Instant);
+    fn draw_region(
+        &mut self,
+        surface: &SurfaceInfo,
+        pixmap: &mut tiny_skia::PixmapMut<'_>,
+        now: Instant,
+        _repair: &DamageList,
+    ) -> DamageList {
+        self.draw(surface, pixmap, now);
+        DamageList::full(pixmap.width(), pixmap.height())
+    }
     /// Every surface that needed it was painted this round.
     fn drawn(&mut self) {}
     /// Longest sleep before the next [`LockApp::update`] (input wakes earlier).
@@ -240,6 +480,7 @@ struct ShmBuffer {
     _file: File,
     width: u32,
     height: u32,
+    pending_repair: DamageList,
 }
 
 impl Drop for ShmBuffer {
@@ -262,6 +503,8 @@ struct LockSurface {
     buffer_scale: i32,
     frame_pending: bool,
     dirty: bool,
+    pending_app_redraw: bool,
+    last_focused: Option<bool>,
     buffers: Vec<ShmBuffer>,
 }
 
@@ -580,6 +823,8 @@ impl State {
             buffer_scale,
             frame_pending: false,
             dirty: true,
+            pending_app_redraw: false,
+            last_focused: None,
             buffers: Vec::new(),
         });
     }
@@ -687,7 +932,7 @@ fn new_buffer(shm: &wl_shm::WlShm, qh: &QueueHandle<State>, width: u32, height: 
     let format = if abgr { wl_shm::Format::Abgr8888 } else { wl_shm::Format::Argb8888 };
     let buffer = pool.create_buffer(0, width_i, height_i, stride_i, format, qh, busy.clone());
     pool.destroy();
-    Ok(ShmBuffer { buffer, busy, map, _file: file, width, height })
+    Ok(ShmBuffer { buffer, busy, map, _file: file, width, height, pending_repair: DamageList::full(width, height) })
 }
 
 /// When a repeating key fires after the one due at `due`: one period later,
@@ -702,16 +947,153 @@ fn next_repeat(due: Instant, now: Instant, rate_hz: i32) -> Instant {
     if next > now { next } else { now + period }
 }
 
+fn swap_rb_rect(data: &mut [u8], stride_px: u32, rect: DamageRect) {
+    if rect.is_empty() || stride_px == 0 {
+        return;
+    }
+    let stride_bytes = stride_px as usize * BYTES_PER_PIXEL as usize;
+    let height = (data.len() / stride_bytes) as u32;
+    let r = rect.clamp(stride_px, height);
+    if r.is_empty() {
+        return;
+    }
+    if r.x == 0 && r.width == stride_px {
+        let start = r.y as usize * stride_bytes;
+        let end = (r.y + r.height) as usize * stride_bytes;
+        data[start..end].as_chunks_mut::<4>().0.iter_mut().for_each(|px| px.swap(0, 2));
+        return;
+    }
+    let x_off = r.x as usize * BYTES_PER_PIXEL as usize;
+    let row_bytes = r.width as usize * BYTES_PER_PIXEL as usize;
+    for y in r.y..(r.y + r.height) {
+        let row_start = y as usize * stride_bytes + x_off;
+        data[row_start..row_start + row_bytes]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|px| px.swap(0, 2));
+    }
+}
+
+trait DamageSlot {
+    fn size(&self) -> (u32, u32);
+    fn frame_mut(&mut self) -> &mut [u8];
+    fn pending_repair_mut(&mut self) -> &mut DamageList;
+}
+
+impl DamageSlot for ShmBuffer {
+    fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn frame_mut(&mut self) -> &mut [u8] {
+        &mut self.map
+    }
+
+    fn pending_repair_mut(&mut self) -> &mut DamageList {
+        &mut self.pending_repair
+    }
+}
+
 /// Paints one surface straight into its shm buffer, which the compositor
 /// isn't reading: a frame of its own beside it would be a third one. The
 /// app writes RGBA (`ABGR8888`); `ARGB8888` is BGRA in memory on
 /// little-endian.
-fn paint(app: &mut dyn LockApp, info: &SurfaceInfo, frame: &mut [u8], (width, height): (u32, u32), abgr: bool, now: Instant) -> Result<()> {
-    let mut pixmap = tiny_skia::PixmapMut::from_bytes(frame, width, height).context("lock buffer size")?;
-    app.draw(info, &mut pixmap, now);
-    if !abgr {
-        frame.as_chunks_mut::<4>().0.iter_mut().for_each(|px| px.swap(0, 2));
+#[expect(clippy::too_many_arguments, reason = "surface buffer pool, dimensions, pixel order and frame clock")]
+fn paint_slot<B: DamageSlot>(
+    app: &mut dyn LockApp,
+    info: &SurfaceInfo,
+    buffers: &mut [B],
+    slot: usize,
+    (width, height): (u32, u32),
+    abgr: bool,
+    force_full: bool,
+    now: Instant,
+) -> Result<DamageList> {
+    let full = DamageList::full(width, height);
+    let repair = if force_full {
+        full
+    } else {
+        buffers[slot].pending_repair_mut().clamp(width, height)
+    };
+    let raw_damage = {
+        let mut pixmap = tiny_skia::PixmapMut::from_bytes(buffers[slot].frame_mut(), width, height).context("lock buffer size")?;
+        app.draw_region(info, &mut pixmap, now, &repair).clamp(width, height)
+    };
+    if !force_full && raw_damage.is_empty() {
+        *buffers[slot].pending_repair_mut() = repair;
+        return Ok(DamageList::EMPTY);
     }
+    let committed_damage = if force_full { full } else { raw_damage };
+    let mut paint_list = committed_damage;
+    paint_list.extend(&repair);
+    if !abgr {
+        let frame = buffers[slot].frame_mut();
+        for &rect in paint_list.as_slice() {
+            swap_rb_rect(frame, width, rect);
+        }
+    }
+    *buffers[slot].pending_repair_mut() = DamageList::EMPTY;
+    for (i, buf) in buffers.iter_mut().enumerate() {
+        if i == slot || buf.size() != (width, height) {
+            continue;
+        }
+        buf.pending_repair_mut().extend(&committed_damage);
+    }
+    Ok(committed_damage)
+}
+
+fn output_surface_name(name: &str, global_id: u32) -> Cow<'_, str> {
+    if name.is_empty() {
+        Cow::Owned(format!("wl_output-{global_id}"))
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SurfacePaintPlan {
+    Skip,
+    Paint { force_full: bool },
+}
+
+fn evaluate_surface_paint(
+    dirty: bool,
+    pending_app_redraw: &mut bool,
+    frame_pending: bool,
+    app_wants: bool,
+    acquire_buffer: impl FnOnce() -> bool,
+) -> SurfacePaintPlan {
+    if frame_pending {
+        *pending_app_redraw |= app_wants;
+        return SurfacePaintPlan::Skip;
+    }
+    if !(dirty || *pending_app_redraw || app_wants) {
+        return SurfacePaintPlan::Skip;
+    }
+    if !acquire_buffer() {
+        *pending_app_redraw |= app_wants;
+        return SurfacePaintPlan::Skip;
+    }
+    SurfacePaintPlan::Paint { force_full: dirty }
+}
+
+#[cfg(test)]
+fn paint(app: &mut dyn LockApp, info: &SurfaceInfo, frame: &mut [u8], (width, height): (u32, u32), abgr: bool, now: Instant) -> Result<()> {
+    struct Single<'a>(&'a mut [u8], (u32, u32), DamageList);
+    impl DamageSlot for Single<'_> {
+        fn size(&self) -> (u32, u32) {
+            self.1
+        }
+        fn frame_mut(&mut self) -> &mut [u8] {
+            self.0
+        }
+        fn pending_repair_mut(&mut self) -> &mut DamageList {
+            &mut self.2
+        }
+    }
+    let mut slots = [Single(frame, (width, height), DamageList::full(width, height))];
+    let _ = paint_slot(app, info, &mut slots, 0, (width, height), abgr, true, now)?;
     Ok(())
 }
 
@@ -891,46 +1273,81 @@ fn drive(
         }
 
         // Paint.
-        let redraw = app.needs_redraw();
         let focus = state.focus.or_else(|| state.outputs.first().map(|o| o.global));
         let (shm, abgr) = (state.shm.clone(), state.abgr);
         let mut painted = false;
         for out in &mut state.outputs {
             let focused = Some(out.global) == focus;
-            let name = out.name.clone();
             let Some(s) = out.surface.as_mut() else { continue };
-            if !s.configured || s.frame_pending || !(redraw || s.dirty) || s.width == 0 || s.height == 0 {
+            if s.last_focused != Some(focused) {
+                s.last_focused = Some(focused);
+                s.dirty = true;
+            }
+            if !s.configured || s.width == 0 || s.height == 0 {
                 continue;
             }
             let (pw, ph, scale) = s.physical_size();
-            s.buffers.retain(|b| b.width == pw && b.height == ph || b.busy.load(Ordering::Acquire));
-            let slot = match s.buffers.iter().position(|b| !b.busy.load(Ordering::Acquire) && b.width == pw && b.height == ph) {
-                Some(i) => i,
-                None if s.buffers.len() < MAX_SHM_BUFFERS => {
-                    s.buffers.push(new_buffer(&shm, &qh, pw, ph, abgr)?);
-                    s.buffers.len() - 1
-                }
-                None => continue,
+            let info = SurfaceInfo {
+                output: output_surface_name(&out.name, out.global).into_owned(),
+                width: s.width,
+                height: s.height,
+                scale,
+                focused,
             };
+            let app_wants = app.surface_needs_redraw(&info);
+            let mut slot = None;
+            let mut alloc_err = None;
+            let plan = evaluate_surface_paint(s.dirty, &mut s.pending_app_redraw, s.frame_pending, app_wants, || {
+                s.buffers.retain(|b| b.width == pw && b.height == ph || b.busy.load(Ordering::Acquire));
+                match s.buffers.iter().position(|b| !b.busy.load(Ordering::Acquire) && b.width == pw && b.height == ph) {
+                    Some(i) => {
+                        slot = Some(i);
+                        true
+                    }
+                    None if s.buffers.len() < MAX_SHM_BUFFERS => match new_buffer(&shm, &qh, pw, ph, abgr) {
+                        Ok(buf) => {
+                            s.buffers.push(buf);
+                            slot = Some(s.buffers.len() - 1);
+                            true
+                        }
+                        Err(err) => {
+                            alloc_err = Some(err);
+                            false
+                        }
+                    },
+                    None => false,
+                }
+            });
+            if let Some(err) = alloc_err {
+                return Err(err);
+            }
+            let SurfacePaintPlan::Paint { force_full } = plan else { continue };
+            let slot = slot.expect("acquired buffer slot");
             // Capture scale/destination before the buffer borrow.
             let attach_scale = s.attach_buffer_scale();
             let dest = s.uses_fractional_scale().then_some((s.width as i32, s.height as i32));
-            let info = SurfaceInfo { output: name, width: s.width, height: s.height, scale, focused };
-            let buf = &mut s.buffers[slot];
-            paint(app, &info, &mut buf.map, (pw, ph), abgr, now)?;
-            buf.busy.store(true, Ordering::Release);
-            // Always re-assert buffer scale: a paint before `PreferredScale`
-            // may have set the integer factor; fractional mode must reset to 1.
-            s.surface.set_buffer_scale(attach_scale);
-            if let (Some(vp), Some((w, h))) = (s.viewport.as_ref(), dest) {
-                vp.set_destination(w, h);
+            let damage = paint_slot(app, &info, &mut s.buffers, slot, (pw, ph), abgr, force_full, now)?;
+            if !damage.is_empty() {
+                let buf = &s.buffers[slot];
+                buf.busy.store(true, Ordering::Release);
+                // Always re-assert buffer scale: a paint before `PreferredScale`
+                // may have set the integer factor; fractional mode must reset to 1.
+                s.surface.set_buffer_scale(attach_scale);
+                if let (Some(vp), Some((w, h))) = (s.viewport.as_ref(), dest) {
+                    vp.set_destination(w, h);
+                }
+                s.surface.attach(Some(&buf.buffer), 0, 0);
+                for rect in damage.as_slice() {
+                    if let Some((x, y, w, h)) = rect.to_wayland() {
+                        s.surface.damage_buffer(x, y, w, h);
+                    }
+                }
+                s.surface.frame(&qh, out.global);
+                s.frame_pending = true;
+                s.surface.commit();
             }
-            s.surface.attach(Some(&buf.buffer), 0, 0);
-            s.surface.damage_buffer(0, 0, pw as i32, ph as i32);
-            s.surface.frame(&qh, out.global);
-            s.frame_pending = true;
-            s.surface.commit();
             s.dirty = false;
+            s.pending_app_redraw = false;
             painted = true;
         }
         if painted {
@@ -1091,7 +1508,9 @@ impl Dispatch<wl_surface::WlSurface, u32> for State {
             && s.buffer_scale != factor
         {
             s.buffer_scale = factor;
-            s.dirty = true;
+            if !s.uses_fractional_scale() {
+                s.dirty = true;
+            }
         }
     }
 }
@@ -1520,5 +1939,413 @@ mod tests {
         assert!(next_displays_off_after_removal(false, []));
         // Removing one on output while another stays on keeps displays on.
         assert!(!next_displays_off_after_removal(false, [Some(true)]));
+    }
+
+    struct MemSlot {
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+        pending_repair: DamageList,
+    }
+
+    impl MemSlot {
+        fn new(width: u32, height: u32) -> Self {
+            Self {
+                width,
+                height,
+                bytes: vec![0xAA; (width * height * BYTES_PER_PIXEL) as usize],
+                pending_repair: DamageList::full(width, height),
+            }
+        }
+    }
+
+    impl DamageSlot for MemSlot {
+        fn size(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        fn frame_mut(&mut self) -> &mut [u8] {
+            &mut self.bytes
+        }
+
+        fn pending_repair_mut(&mut self) -> &mut DamageList {
+            &mut self.pending_repair
+        }
+    }
+
+    struct MultiMarker {
+        bg: [u8; 4],
+        markers: Vec<(DamageRect, [u8; 4])>,
+        prev_markers: Option<Vec<DamageRect>>,
+        focus_only: bool,
+        return_empty: bool,
+        full_draws: usize,
+        partial_draws: usize,
+    }
+
+    impl MultiMarker {
+        fn paint_rect_into(&self, pixmap: &mut tiny_skia::PixmapMut<'_>, rect: DamageRect) {
+            let w = pixmap.width();
+            let h = pixmap.height();
+            let r = rect.clamp(w, h);
+            let data = pixmap.data_mut();
+            for y in r.y..(r.y + r.height) {
+                for x in r.x..(r.x + r.width) {
+                    let mut px = self.bg;
+                    for &(m, color) in &self.markers {
+                        if x >= m.x && x < m.x + m.width && y >= m.y && y < m.y + m.height {
+                            px = color;
+                        }
+                    }
+                    let off = ((y * w + x) * BYTES_PER_PIXEL) as usize;
+                    data[off..off + 4].copy_from_slice(&px);
+                }
+            }
+        }
+
+        fn expected_frame(&self, width: u32, height: u32, abgr: bool) -> Vec<u8> {
+            let mut out = vec![0u8; (width * height * BYTES_PER_PIXEL) as usize];
+            {
+                let mut pm = tiny_skia::PixmapMut::from_bytes(&mut out, width, height).unwrap();
+                self.paint_rect_into(&mut pm, DamageRect::full(width, height));
+            }
+            if !abgr {
+                swap_rb_rect(&mut out, width, DamageRect::full(width, height));
+            }
+            out
+        }
+    }
+
+    impl LockApp for MultiMarker {
+        fn key(&mut self, _: KeyInput) {}
+        fn update(&mut self, _: Instant) -> AppControl {
+            AppControl::Continue
+        }
+        fn needs_redraw(&self) -> bool {
+            true
+        }
+        fn surface_needs_redraw(&self, surface: &SurfaceInfo) -> bool {
+            !self.focus_only || surface.focused
+        }
+        fn draw(&mut self, _: &SurfaceInfo, pixmap: &mut tiny_skia::PixmapMut<'_>, _: Instant) {
+            self.full_draws += 1;
+            self.paint_rect_into(pixmap, DamageRect::full(pixmap.width(), pixmap.height()));
+            self.prev_markers = Some(self.markers.iter().map(|(r, _)| *r).collect());
+        }
+        fn draw_region(
+            &mut self,
+            _: &SurfaceInfo,
+            pixmap: &mut tiny_skia::PixmapMut<'_>,
+            _: Instant,
+            repair: &DamageList,
+        ) -> DamageList {
+            if self.return_empty {
+                return DamageList::EMPTY;
+            }
+            let full = DamageList::full(pixmap.width(), pixmap.height());
+            let mut current_damage = DamageList::EMPTY;
+            match &self.prev_markers {
+                Some(prev) => {
+                    for &r in prev {
+                        current_damage.push(r);
+                    }
+                    for &(r, _) in &self.markers {
+                        current_damage.push(r);
+                    }
+                }
+                None => current_damage = full,
+            }
+            current_damage = current_damage.clamp(pixmap.width(), pixmap.height());
+            let mut paint_list = current_damage;
+            paint_list.extend(repair);
+            if paint_list == full {
+                self.full_draws += 1;
+            } else {
+                self.partial_draws += 1;
+            }
+            for &rect in paint_list.as_slice() {
+                self.paint_rect_into(pixmap, rect);
+            }
+            self.prev_markers = Some(self.markers.iter().map(|(r, _)| *r).collect());
+            current_damage
+        }
+        fn next_wakeup(&self, _: Instant) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    fn assert_pairwise_disjoint(list: &DamageList) {
+        let slice = list.as_slice();
+        for i in 0..slice.len() {
+            assert!(!slice[i].is_empty(), "empty rect in DamageList: {list:?}");
+            for j in (i + 1)..slice.len() {
+                assert!(
+                    !slice[i].intersects(slice[j]),
+                    "rects {:?} and {:?} intersect in {list:?}",
+                    slice[i],
+                    slice[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn damage_rect_operations_clamp_union_area_and_convert() {
+        assert_eq!(DamageRect::new(5, 6, 0, 10), DamageRect::EMPTY);
+        assert_eq!(DamageRect::new(5, 6, 10, 0), DamageRect::EMPTY);
+        assert_eq!(DamageRect::full(0, 10), DamageRect::EMPTY);
+        let a = DamageRect::new(4, 6, 10, 8);
+        let b = DamageRect::new(10, 2, 12, 6);
+        assert_eq!(a.area(), 80);
+        assert_eq!(b.area(), 72);
+        assert_eq!(a.union(b), DamageRect::new(4, 2, 18, 12));
+        assert_eq!(a.union(DamageRect::EMPTY), a);
+        assert_eq!(DamageRect::EMPTY.union(b), b);
+        assert!(a.intersects(b));
+        assert!(!a.intersects(DamageRect::new(14, 6, 4, 4)));
+        assert!(a.union(b).contains(a));
+        assert!(a.union(b).contains(b));
+        assert!(a.contains(DamageRect::EMPTY));
+        assert!(!DamageRect::EMPTY.contains(a));
+        assert_eq!(b.clamp(16, 10), DamageRect::new(10, 2, 6, 6));
+        assert_eq!(DamageRect::new(20, 0, 5, 5).clamp(16, 10), DamageRect::EMPTY);
+        assert_eq!(DamageRect::from_f32_bounds(-2.3, 1.2, 5.1, 8.9, 10, 10), DamageRect::new(0, 1, 6, 8));
+        assert_eq!(DamageRect::EMPTY.to_wayland(), None);
+        assert_eq!(a.to_wayland(), Some((4, 6, 10, 8)));
+    }
+
+    #[test]
+    fn damage_list_maintains_pairwise_disjointness_and_transitive_collapse() {
+        let mut list = DamageList::EMPTY;
+        assert!(list.is_empty());
+        list.push(DamageRect::EMPTY);
+        assert!(list.is_empty());
+
+        let r1 = DamageRect::new(0, 0, 4, 4);
+        let r2 = DamageRect::new(6, 0, 4, 4);
+        let r3 = DamageRect::new(4, 2, 3, 4);
+        let r4 = DamageRect::new(2, 5, 4, 4);
+        list.push(r1);
+        list.push(r2);
+        list.push(r4);
+        assert_eq!(list.as_slice().len(), 3);
+        assert_pairwise_disjoint(&list);
+
+        list.push(r3);
+        assert_pairwise_disjoint(&list);
+        assert_eq!(list.as_slice().len(), 1);
+        assert_eq!(list.as_slice()[0], DamageRect::new(0, 0, 10, 9));
+        assert!(list.contains_rect(r1));
+        assert!(list.contains_rect(r2));
+        assert!(list.contains_rect(r3));
+        assert!(list.contains_rect(r4));
+        assert!(list.intersects_rect(DamageRect::new(9, 8, 5, 5)));
+        assert!(!list.intersects_rect(DamageRect::new(10, 0, 5, 5)));
+        assert_eq!(list.bounding_rect(), DamageRect::new(0, 0, 10, 9));
+        assert_eq!(list.total_area(), 90);
+    }
+
+    #[test]
+    fn damage_list_overflow_merges_minimum_waste_pair_and_stays_disjoint() {
+        let mut list = DamageList::EMPTY;
+        let far_a = DamageRect::new(0, 0, 4, 4);
+        let far_b = DamageRect::new(100, 0, 4, 4);
+        let close_a = DamageRect::new(20, 20, 4, 4);
+        let close_b = DamageRect::new(25, 20, 4, 4);
+        let far_c = DamageRect::new(0, 100, 4, 4);
+        for r in [far_a, far_b, close_a, far_c, close_b] {
+            list.push(r);
+            assert_pairwise_disjoint(&list);
+        }
+        assert_eq!(list.as_slice().len(), MAX_DAMAGE_RECTS);
+        assert!(list.contains_rect(close_a.union(close_b)));
+        for r in [far_a, far_b, close_a, close_b, far_c] {
+            assert!(list.contains_rect(r));
+        }
+
+        let mut trap = DamageList::EMPTY;
+        let tl = DamageRect::new(10, 10, 4, 4);
+        let br = DamageRect::new(16, 16, 4, 4);
+        let mid = DamageRect::new(14, 14, 2, 2);
+        let other1 = DamageRect::new(200, 0, 4, 4);
+        let other2 = DamageRect::new(0, 200, 4, 4);
+        for r in [tl, br, mid, other1, other2] {
+            trap.push(r);
+            assert_pairwise_disjoint(&trap);
+        }
+        for r in [tl, br, mid, other1, other2] {
+            assert!(trap.contains_rect(r));
+        }
+
+        let clamped = trap.clamp(20, 20);
+        assert_pairwise_disjoint(&clamped);
+        assert_eq!(clamped.bounding_rect(), DamageRect::new(10, 10, 10, 10));
+    }
+
+    #[test]
+    fn double_and_triple_buffered_multi_rect_partial_damage_and_bgra_swap() {
+        let (w, h) = (32u32, 24u32);
+        let info = SurfaceInfo { output: "DP-1".into(), width: w, height: h, scale: 1.0, focused: true };
+        for abgr in [false, true] {
+            for buf_count in [2usize, MAX_SHM_BUFFERS] {
+                let mut app = MultiMarker {
+                    bg: [12, 34, 200, 255],
+                    markers: vec![
+                        (DamageRect::new(1, 1, 3, 2), [240, 20, 50, 255]),
+                        (DamageRect::new(24, 18, 3, 2), [30, 220, 80, 255]),
+                    ],
+                    prev_markers: None,
+                    focus_only: false,
+                    return_empty: false,
+                    full_draws: 0,
+                    partial_draws: 0,
+                };
+                let mut buffers = (0..buf_count).map(|_| MemSlot::new(w, h)).collect::<Vec<_>>();
+                let now = Instant::now();
+                let frames = [
+                    vec![(DamageRect::new(1, 1, 3, 2), [240, 20, 50, 255]), (DamageRect::new(24, 18, 3, 2), [30, 220, 80, 255])],
+                    vec![(DamageRect::new(5, 2, 3, 2), [240, 20, 50, 255]), (DamageRect::new(20, 16, 3, 2), [30, 220, 80, 255])],
+                    vec![(DamageRect::new(10, 4, 3, 2), [240, 20, 50, 255]), (DamageRect::new(14, 14, 3, 2), [30, 220, 80, 255])],
+                    vec![(DamageRect::new(2, 16, 3, 2), [240, 20, 50, 255]), (DamageRect::new(26, 2, 3, 2), [30, 220, 80, 255])],
+                    vec![(DamageRect::new(6, 10, 4, 3), [240, 20, 50, 255]), (DamageRect::new(18, 10, 4, 3), [30, 220, 80, 255])],
+                ];
+                for (frame_idx, markers) in frames.into_iter().enumerate() {
+                    app.markers = markers;
+                    let slot = frame_idx % buf_count;
+                    let damage = paint_slot(&mut app, &info, &mut buffers, slot, (w, h), abgr, false, now).unwrap();
+                    assert_pairwise_disjoint(&damage);
+                    assert!(buffers[slot].pending_repair.is_empty());
+                    assert_eq!(
+                        buffers[slot].bytes,
+                        app.expected_frame(w, h, abgr),
+                        "frame {frame_idx} (abgr={abgr}, bufs={buf_count}) diverged"
+                    );
+                    if frame_idx >= buf_count {
+                        assert!(damage.total_area() < u64::from(w) * u64::from(h));
+                    }
+                }
+                assert_eq!(app.full_draws, buf_count);
+                assert!(app.partial_draws >= 2);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_bgra_swap_handles_disjoint_and_overlapping_repairs_once() {
+        let (w, h) = (16u32, 12u32);
+        let info = SurfaceInfo { output: "DP-1".into(), width: w, height: h, scale: 1.0, focused: true };
+        let mut app = MultiMarker {
+            bg: [10, 20, 30, 255],
+            markers: vec![(DamageRect::new(2, 2, 2, 2), [200, 100, 50, 255])],
+            prev_markers: None,
+            focus_only: false,
+            return_empty: false,
+            full_draws: 0,
+            partial_draws: 0,
+        };
+        let mut buffers = vec![MemSlot::new(w, h)];
+        let now = Instant::now();
+        paint_slot(&mut app, &info, &mut buffers, 0, (w, h), false, false, now).unwrap();
+        buffers[0].bytes[0..4].copy_from_slice(&[99, 88, 77, 255]);
+        let mut overlap_repair = DamageList::EMPTY;
+        overlap_repair.push(DamageRect::new(3, 2, 3, 2));
+        overlap_repair.push(DamageRect::new(10, 8, 2, 2));
+        buffers[0].pending_repair = overlap_repair;
+        app.markers = vec![(DamageRect::new(4, 2, 2, 2), [210, 110, 60, 255])];
+
+        let damage = paint_slot(&mut app, &info, &mut buffers, 0, (w, h), false, false, now).unwrap();
+        assert_pairwise_disjoint(&damage);
+        assert_eq!(&buffers[0].bytes[0..4], &[99, 88, 77, 255]);
+        let off_marker = ((2 * w + 4) * BYTES_PER_PIXEL) as usize;
+        assert_eq!(&buffers[0].bytes[off_marker..off_marker + 4], &[60, 110, 210, 255]);
+        let off_repair = ((8 * w + 10) * BYTES_PER_PIXEL) as usize;
+        assert_eq!(&buffers[0].bytes[off_repair..off_repair + 4], &[30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn resize_sibling_filtering_does_not_mutate_old_size_buffers() {
+        let old_slot = MemSlot::new(10, 10);
+        let new_slot = MemSlot::new(20, 16);
+        let sibling_new = MemSlot::new(20, 16);
+        let mut buffers = vec![old_slot, new_slot, sibling_new];
+        buffers[0].pending_repair = DamageList::single(DamageRect::new(1, 1, 2, 2));
+        buffers[2].pending_repair = DamageList::EMPTY;
+        let info = SurfaceInfo { output: "DP-1".into(), width: 20, height: 16, scale: 1.0, focused: true };
+        let mut app = MultiMarker {
+            bg: [10, 20, 30, 255],
+            markers: vec![(DamageRect::new(12, 12, 4, 3), [250, 10, 20, 255])],
+            prev_markers: Some(vec![DamageRect::new(12, 12, 4, 3)]),
+            focus_only: false,
+            return_empty: false,
+            full_draws: 0,
+            partial_draws: 0,
+        };
+        let damage = paint_slot(&mut app, &info, &mut buffers, 1, (20, 16), true, false, Instant::now()).unwrap();
+        assert_eq!(damage, DamageList::single(DamageRect::new(12, 12, 4, 3)));
+        assert_eq!(buffers[0].pending_repair, DamageList::single(DamageRect::new(1, 1, 2, 2)));
+        assert_eq!(buffers[2].pending_repair, damage);
+    }
+
+    #[test]
+    fn zero_damage_return_preserves_slot_repair_and_skips_sibling_propagation() {
+        let (w, h) = (12u32, 10u32);
+        let info = SurfaceInfo { output: "DP-1".into(), width: w, height: h, scale: 1.0, focused: true };
+        let mut buffers = vec![MemSlot::new(w, h), MemSlot::new(w, h)];
+        let original_repair = DamageList::single(DamageRect::new(2, 2, 4, 4));
+        buffers[0].pending_repair = original_repair;
+        buffers[1].pending_repair = DamageList::EMPTY;
+        let before_bytes = buffers[0].bytes.clone();
+        let mut app = MultiMarker {
+            bg: [10, 20, 30, 255],
+            markers: Vec::new(),
+            prev_markers: Some(Vec::new()),
+            focus_only: false,
+            return_empty: true,
+            full_draws: 0,
+            partial_draws: 0,
+        };
+        let damage = paint_slot(&mut app, &info, &mut buffers, 0, (w, h), false, false, Instant::now()).unwrap();
+        assert!(damage.is_empty());
+        assert_eq!(buffers[0].pending_repair, original_repair);
+        assert!(buffers[1].pending_repair.is_empty());
+        assert_eq!(buffers[0].bytes, before_bytes);
+
+        let forced = paint_slot(&mut app, &info, &mut buffers, 0, (w, h), false, true, Instant::now()).unwrap();
+        assert_eq!(forced, DamageList::full(w, h));
+        assert!(buffers[0].pending_repair.is_empty());
+        assert_eq!(buffers[1].pending_repair, DamageList::full(w, h));
+    }
+
+    #[test]
+    fn unnamed_outputs_fall_back_to_unique_global_names() {
+        assert_eq!(output_surface_name("DP-1", 42), "DP-1");
+        assert_eq!(output_surface_name("", 7), "wl_output-7");
+        assert_ne!(output_surface_name("", 7), output_surface_name("", 8));
+    }
+
+    #[test]
+    fn multi_output_deferred_redraw_latches_across_blocked_outputs() {
+        let mut app_dirty = true;
+        let mut out_a_pending = false;
+        let mut out_b_pending = false;
+
+        let plan_a = evaluate_surface_paint(false, &mut out_a_pending, false, app_dirty, || true);
+        let plan_b = evaluate_surface_paint(false, &mut out_b_pending, true, app_dirty, || true);
+        assert_eq!(plan_a, SurfacePaintPlan::Paint { force_full: false });
+        assert_eq!(plan_b, SurfacePaintPlan::Skip);
+        assert!(out_b_pending);
+
+        app_dirty = false;
+        let plan_b_unblocked = evaluate_surface_paint(false, &mut out_b_pending, false, app_dirty, || true);
+        assert_eq!(plan_b_unblocked, SurfacePaintPlan::Paint { force_full: false });
+        out_b_pending = false;
+
+        app_dirty = true;
+        let plan_no_buf = evaluate_surface_paint(false, &mut out_b_pending, false, app_dirty, || false);
+        assert_eq!(plan_no_buf, SurfacePaintPlan::Skip);
+        assert!(out_b_pending);
+        app_dirty = false;
+        let plan_buf_ready = evaluate_surface_paint(false, &mut out_b_pending, false, app_dirty, || true);
+        assert_eq!(plan_buf_ready, SurfacePaintPlan::Paint { force_full: false });
     }
 }

@@ -10,6 +10,15 @@ Fixes translucent corner flare and hover tab leaks on the wallpaper-frosted Main
 Maintenance now matches your Screenshot text recognition setting when checking
 and repairing OCR models.
 
+### Improved
+
+- **Faster, lighter lock-screen rendering.** Only the changed password and
+  avatar areas repaint while typing, shaking, or checking, and the lock screen
+  drops cached backdrop memory while standing still. Unfocused displays skip
+  password frames, battery readings refresh every 5 seconds, and the lock
+  screen now follows Animation speed and freezes the checking spinner and
+  wrong-password shake under Reduce motion.
+
 ### Fixed
 
 - **Main Menu curved corners and hover tab in wallpaper-frost mode.** Match the

@@ -32,6 +32,7 @@
 //! requests (`loginctl lock-session`, idle daemons, the session menu's Lock)
 //! do too while `general.lock_screen` is on.
 
+mod cache;
 mod grace;
 pub mod look;
 mod material;
@@ -66,7 +67,6 @@ mod adopt {
     }
 }
 
-use std::collections::HashMap;
 use std::os::fd::BorrowedFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,7 +75,10 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use mandara_config::desktop::LockBiometricTrigger;
-use mandara_core::session_lock::{AppControl, DisplayPower, KeyInput, KeyboardState, LockApp, LockMode, LockOutcome, SurfaceInfo};
+use mandara_core::session_lock::{
+    AppControl, DamageList, DamageRect, DisplayPower, KeyInput, KeyboardState, LockApp, LockMode,
+    LockOutcome, SurfaceInfo,
+};
 use mandara_core::password_symbols::{self as symbols, Fades, Row, Symbol};
 use mandara_core::{FrameClock, SpringConfig, SpringValue};
 use mandara_i18n::{t, tk};
@@ -115,6 +118,11 @@ const PROMPT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const LOAD_POLL: Duration = Duration::from_millis(50);
 /// How often an idle screen with lock widgets looks for their new data.
 const WIDGET_POLL: Duration = Duration::from_secs(1);
+const BATTERY_REFRESH: Duration = Duration::from_secs(5);
+const MAX_BACKGROUNDS: usize = 4;
+pub(super) const MAX_AUTH_SHAKE_PX: f32 = 100.0;
+const AUTH_LOWER_BELOW_PX: f32 = 84.0;
+const WRONG_PASSWORD_SHAKE: f32 = -2600.0;
 /// Slack after a clock boundary, so the wake lands just after the change
 /// and never just before it.
 const TICK_SLACK_MS: u64 = 5;
@@ -268,6 +276,7 @@ fn build_screen_with_config(demo: bool, deadline: Option<Instant>, minimal: bool
     // Date language (Studio → Date, time & location): this process never
     // runs `style::init`, so set it here too.
     crate::widgets::clock::set_locale_override(&cfg.datetime.time_locale);
+    mandara_core::spring::set_time_scale(cfg.motion.speed);
     let dark = cfg.theme.mode.is_dark();
     let palette = if minimal {
         mandara_theme::engine::default_palette(dark)
@@ -303,7 +312,7 @@ fn build_screen_with_config(demo: bool, deadline: Option<Instant>, minimal: bool
         screen.set_soft_alpha(alpha);
     }
     if !minimal {
-        screen.avatar = load_avatar(&screen.user, AVATAR_PX);
+        screen.set_avatar(load_avatar(&screen.user, AVATAR_PX));
         let look = look::LockLook::from_config(cfg);
         let wallpaper = mandara_config::desktop::effective_wallpaper(cfg.wallpaper.path.as_ref(), &cfg.wallpaper.variants, None, dark)
             .map(|p| mandara_config::paths::expand_tilde(&p.to_string_lossy()));
@@ -439,10 +448,30 @@ impl LockApp for SessionLocker {
         self.screen.as_ref().is_some_and(LockApp::needs_redraw)
     }
 
+    fn surface_needs_redraw(&self, surface: &SurfaceInfo) -> bool {
+        self.screen.as_ref().is_some_and(|screen| screen.surface_needs_redraw(surface))
+    }
+
     fn draw(&mut self, surface: &SurfaceInfo, pixmap: &mut PixmapMut<'_>, now: Instant) {
         match &mut self.screen {
             Some(screen) => screen.draw(surface, pixmap, now),
             None => pixmap.fill(tiny_skia::Color::BLACK),
+        }
+    }
+
+    fn draw_region(
+        &mut self,
+        surface: &SurfaceInfo,
+        pixmap: &mut PixmapMut<'_>,
+        now: Instant,
+        repair: &DamageList,
+    ) -> DamageList {
+        match &mut self.screen {
+            Some(screen) => screen.draw_region(surface, pixmap, now, repair),
+            None => {
+                pixmap.fill(tiny_skia::Color::BLACK);
+                DamageList::full(pixmap.width(), pixmap.height())
+            }
         }
     }
 
@@ -565,11 +594,39 @@ fn initials(name: &str) -> String {
 
 // ───────────────────────────── the screen ─────────────────────────────
 
+#[derive(Clone, PartialEq)]
 pub struct Fonts {
     pub display: String,
     pub ui: String,
     pub arabic: String,
     pub fallbacks: Vec<String>,
+}
+
+#[derive(Copy, Clone, PartialEq)]
+struct BackgroundKey {
+    size: (u32, u32),
+    wallpaper_rev: u64,
+    wallpaper_identity: Option<(usize, u32, u32)>,
+    design: mandara_config::desktop::LockDesign,
+    solid: bool,
+    dim_bits: u32,
+    vignette_bits: u32,
+    extra_scrim_bits: u32,
+    surface_dim: Color,
+    primary: Color,
+    tertiary: Color,
+    accent_gradient_end: Color,
+    primary_glow: Color,
+}
+
+struct BackgroundEntry {
+    key: BackgroundKey,
+    pixmap: Pixmap,
+    last_used: u64,
+}
+
+fn pixmap_identity(pm: Option<&Pixmap>) -> Option<(usize, u32, u32)> {
+    pm.map(|p| (p.data().as_ptr() as usize, p.width(), p.height()))
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -591,20 +648,6 @@ enum Note {
     Info(String),
 }
 
-/// Multiply the RGB channels of a premultiplied frame by `1 - alpha`, leaving
-/// its alpha alone: a black overlay on an opaque lock surface.
-fn apply_soft_tint(pm: &mut PixmapMut<'_>, alpha: f32) {
-    if alpha <= 0.0 {
-        return;
-    }
-    let k = ((1.0 - alpha.clamp(0.0, 1.0)) * 256.0) as u32;
-    for rgba in pm.data_mut().as_chunks_mut::<4>().0 {
-        for channel in &mut rgba[..3] {
-            *channel = ((*channel as u32 * k) >> 8) as u8;
-        }
-    }
-}
-
 pub struct LockScreen {
     demo: bool,
     palette: MandaraPalette,
@@ -612,9 +655,12 @@ pub struct LockScreen {
     clock_24h: bool,
     user: PasswdEntry,
     avatar: Option<Pixmap>,
+    avatar_rev: u64,
     wallpaper: Option<Pixmap>,
+    wallpaper_rev: u64,
     wallpaper_rx: Option<std::sync::mpsc::Receiver<LoadedWallpaper>>,
-    backgrounds: HashMap<(u32, u32), Pixmap>,
+    backgrounds: Vec<BackgroundEntry>,
+    background_visits: u64,
     text: TextPainter,
     auth: AuthWorker,
     /// What is typed; [`Zeroizing`] wipes it when the screen goes away too.
@@ -631,6 +677,7 @@ pub struct LockScreen {
     checking_len: usize,
     /// When the running password check started (while `phase` is `Checking`).
     checking_since: Option<Instant>,
+    spinner_elapsed: f32,
     /// Deadline after which an unanswered PAM prompt is abandoned unless a key
     /// press resets it (set while `active_prompt` is `Some` and `phase` is `Idle`).
     prompt_deadline: Option<Instant>,
@@ -644,9 +691,8 @@ pub struct LockScreen {
     shake: SpringValue<f32>,
     exit: SpringValue<f32>,
     flash: SpringValue<f32>,
-    started: Instant,
     /// The clock face as of the last frame ([`crate::widgets::clock::local_stamp`]).
-    stamp: i64,
+    stamp: Option<i64>,
     dirty: bool,
     animating: bool,
     deadline: Option<Instant>,
@@ -659,6 +705,7 @@ pub struct LockScreen {
     /// Configurable look (`[lock]`).
     look: look::LockLook,
     widgets: crate::backdrop::widgets::passive::Canvas,
+    widgets_input_rev: u64,
     /// The Material You design's scalloped avatar: toward a circle (0 =
     /// scalloped) and its turn from keystrokes (radians).
     morph: SpringValue<f32>,
@@ -669,6 +716,10 @@ pub struct LockScreen {
     /// Opacity of the software-brightness overlay captured when this locker
     /// started (`MANDARA_SOFT_BRIGHTNESS_ALPHA`).
     soft_alpha: f32,
+    cached_battery: Option<(Instant, Option<(u8, bool)>)>,
+    cached_clock: Option<cache::ClockTextCache>,
+    output_scenes: Vec<cache::OutputSceneEntry>,
+    scene_visits: u64,
     /// Wake-only safety guard: starts disarmed on lock, arms only after
     /// suspend or display-off, and fires at most once per wake.
     wake: wake::WakeGuard,
@@ -730,11 +781,15 @@ impl LockScreen {
             fonts,
             clock_24h,
             avatar: None,
+            avatar_rev: 0,
             wallpaper: None,
+            wallpaper_rev: 0,
             wallpaper_rx: wallpaper.filter(|p| p.is_file()).map(|p| load_wallpaper(p, look::LockLook::default().blur_sigma(), false)),
             look: look::LockLook::default(),
             widgets: Default::default(),
-            backgrounds: HashMap::new(),
+            widgets_input_rev: 0,
+            backgrounds: Vec::new(),
+            background_visits: 0,
             text,
             auth,
             password: Zeroizing::new(String::with_capacity(MAX_PASSWORD)),
@@ -744,6 +799,7 @@ impl LockScreen {
             rtl: mandara_i18n::language().is_rtl(),
             checking_len: 0,
             checking_since: None,
+            spinner_elapsed: 0.0,
             prompt_deadline: None,
             attempt_kind: None,
             active_prompt: None,
@@ -755,8 +811,7 @@ impl LockScreen {
             shake: SpringValue::new(0.0, SHAKE),
             exit: SpringValue::new(0.0, EXIT),
             flash,
-            started: Instant::now(),
-            stamp: -1,
+            stamp: None,
             dirty: true,
             animating: true,
             deadline,
@@ -768,10 +823,143 @@ impl LockScreen {
             spin: SpringValue::new(0.0, material::spring(crate::components::motion::Feel::FastSpatial)),
             wallpaper_luma: None,
             soft_alpha: 0.0,
+            cached_battery: None,
+            cached_clock: None,
+            output_scenes: Vec::new(),
+            scene_visits: 0,
             wake: wake::WakeGuard::new(),
             sleep_rx: None,
             wake_fd: None,
         }
+    }
+
+    fn set_wallpaper(&mut self, wallpaper: Option<Pixmap>) {
+        self.wallpaper = wallpaper;
+        self.wallpaper_rev = self.wallpaper_rev.wrapping_add(1);
+        self.backgrounds.clear();
+    }
+
+    fn set_avatar(&mut self, avatar: Option<Pixmap>) {
+        self.avatar = avatar;
+        self.avatar_rev = self.avatar_rev.wrapping_add(1);
+    }
+
+    fn is_settled(&self) -> bool {
+        !self.reveal.is_animating()
+            && !self.exit.is_animating()
+            && self.reveal.value() == 1.0
+            && self.exit.value() == 0.0
+    }
+
+    fn is_idle_at_rest(&self) -> bool {
+        !self.animating
+            && self.phase == Phase::Idle
+            && self.password.is_empty()
+            && self.active_prompt.is_none()
+            && self.note.is_none()
+    }
+
+    fn battery_status(&mut self, now: Instant) -> Option<(u8, bool)> {
+        if !self.look.cfg.show_battery {
+            return None;
+        }
+        if let Some((at, value)) = self.cached_battery
+            && now.saturating_duration_since(at) < BATTERY_REFRESH
+        {
+            return value;
+        }
+        let value = look::battery();
+        self.cached_battery = Some((now, value));
+        value
+    }
+
+    fn clock_text_matches_current(&self, cached: &cache::ClockTextCache) -> bool {
+        self.stamp == Some(cached.stamp)
+            && cached.clock_24h == self.clock_24h
+            && cached.custom_time == self.look.custom_time
+            && cached.show_date == self.look.cfg.show_date
+            && cached.lang == mandara_i18n::language()
+            && cached.time_pattern == self.look.time_pattern
+            && cached.date_pattern == self.look.date_pattern
+    }
+
+    fn ensure_clock_text(&mut self) {
+        if self.cached_clock.as_ref().is_some_and(|cached| self.clock_text_matches_current(cached)) {
+            return;
+        }
+        use chrono::Timelike as _;
+        let local = chrono::Local::now();
+        let stamp = crate::widgets::clock::local_stamp(&local, self.ticks_seconds());
+        self.stamp = Some(stamp);
+        let time_text = crate::widgets::clock::format_with(&local, &self.look.time_pattern, LOCK_TIME_FALLBACK);
+        let ampm = if self.look.custom_time || self.clock_24h {
+            None
+        } else {
+            let (pm, _) = local.hour12();
+            Some(if pm { "PM".into() } else { "AM".into() })
+        };
+        let date_text = self.look.cfg.show_date.then(|| match &self.look.date_pattern {
+            Some(pattern) => crate::widgets::clock::format_with(&local, pattern, t("%A, %-d %B")),
+            None => crate::widgets::clock::localized(&local, t("%A, %-d %B")),
+        });
+        self.cached_clock = Some(cache::ClockTextCache {
+            stamp,
+            time_pattern: self.look.time_pattern.clone(),
+            date_pattern: self.look.date_pattern.clone(),
+            clock_24h: self.clock_24h,
+            custom_time: self.look.custom_time,
+            show_date: self.look.cfg.show_date,
+            lang: mandara_i18n::language(),
+            time_text,
+            ampm,
+            date_text,
+        });
+    }
+
+    fn static_scene_meta(
+        &self,
+        info: &SurfaceInfo,
+        (width, height): (u32, u32),
+        focused: bool,
+        blank: bool,
+        battery: Option<(u8, bool)>,
+    ) -> cache::StaticSceneMeta {
+        cache::StaticSceneMeta {
+            width,
+            height,
+            logical_width: info.width,
+            logical_height: info.height,
+            scale_bits: info.scale.to_bits(),
+            focused,
+            blank,
+            demo: self.demo,
+            rtl: self.rtl,
+            clock_24h: self.clock_24h,
+            lang: mandara_i18n::language(),
+            wallpaper_rev: self.wallpaper_rev,
+            wallpaper_identity: pixmap_identity(self.wallpaper.as_ref()),
+            wallpaper_luma_bits: self.wallpaper_luma.map(f32::to_bits),
+            avatar_rev: if focused { self.avatar_rev } else { 0 },
+            avatar_identity: focused.then(|| pixmap_identity(self.avatar.as_ref())).flatten(),
+            widgets_rev: self.widgets.revision_for((width, height)),
+            battery,
+        }
+    }
+
+    fn store_output_scene(&mut self, info: &SurfaceInfo, scene: cache::OutputScene) {
+        if let Some(entry) = self.output_scenes.iter_mut().find(|e| e.matches_surface(info)) {
+            entry.scene = scene;
+            return;
+        }
+        if self.output_scenes.len() >= cache::MAX_OUTPUT_SCENES
+            && let Some((oldest_idx, _)) = self.output_scenes.iter().enumerate().min_by_key(|(_, e)| e.scene.last_used)
+        {
+            self.output_scenes.swap_remove(oldest_idx);
+        }
+        self.output_scenes.push(cache::OutputSceneEntry {
+            output: info.output.clone(),
+            scene,
+        });
     }
 
     /// Connects a background `PrepareForSleep` receiver and optional wake fd
@@ -808,35 +996,42 @@ impl LockScreen {
     /// The shell passes the current software-brightness alpha when it spawns
     /// the locker; brightness can't normally change while the screen is locked.
     pub fn set_soft_alpha(&mut self, alpha: f32) {
-        self.soft_alpha = alpha.clamp(0.0, 1.0);
+        let clamped = if alpha.is_nan() { 0.0 } else { alpha.clamp(0.0, 1.0) };
+        if clamped.to_bits() != self.soft_alpha.to_bits() {
+            self.soft_alpha = clamped;
+            self.dirty = true;
+        }
     }
 
     /// Applies the configured look and starts loading its background.
     pub fn set_look(&mut self, look: look::LockLook, background: Option<PathBuf>) {
         if let Some(tokens) = look.cfg.design.tokens()
-            && let Some(theme) = mandara_theme::catalog::find(tokens.preset) {
-                self.palette = theme.palette(!tokens.light);
-                if let Ok(accent) = Color::from_hex(tokens.accent) {
-                    self.palette.primary = accent;
-                    self.palette.rederive_accents();
-                }
+            && let Some(theme) = mandara_theme::catalog::find(tokens.preset)
+        {
+            self.palette = theme.palette(!tokens.light);
+            if let Ok(accent) = Color::from_hex(tokens.accent) {
+                self.palette.primary = accent;
+                self.palette.rederive_accents();
+            }
+            if look.cfg.design == mandara_config::desktop::LockDesign::Meridian {
                 // Its small text sits on the wallpaper, not on a card: the
                 // quiet ink of a card would fade into it.
-                if look.cfg.design == mandara_config::desktop::LockDesign::Meridian {
-                    self.palette.on_surface_variant = self.palette.on_surface;
-                }
+                self.palette.on_surface_variant = self.palette.on_surface;
+            }
         }
         let seed = look.cfg.design == mandara_config::desktop::LockDesign::MaterialYou;
         self.wallpaper_rx = background.filter(|p| p.is_file()).map(|p| load_wallpaper(p, look.blur_sigma(), seed));
-        self.wallpaper = None;
+        self.set_wallpaper(None);
         self.clock_24h = look.clock_24h;
         self.look = look;
-        self.backgrounds.clear();
+        self.widgets_input_rev = self.widgets_input_rev.wrapping_add(1);
         self.dirty = true;
     }
 
     fn reject(&mut self, note: Note) {
-        self.shake.add_velocity([-2600.0, 0.0, 0.0, 0.0]);
+        if !self.look.reduced_motion {
+            self.shake.add_velocity([WRONG_PASSWORD_SHAKE, 0.0, 0.0, 0.0]);
+        }
         self.flash.snap_to(1.0);
         self.flash.set_target(0.0);
         self.note = Some(note);
@@ -873,6 +1068,7 @@ impl LockScreen {
                     self.attempt_kind = Some(AttemptKind::Password);
                     self.checking_len = shown;
                     self.checking_since = Some(Instant::now());
+                    self.spinner_elapsed = 0.0;
                     self.prompt_deadline = None;
                     self.phase = Phase::Checking;
                     self.note = None;
@@ -905,10 +1101,12 @@ impl LockScreen {
                 self.attempt_kind = Some(AttemptKind::Password);
                 self.checking_len = shown;
                 self.checking_since = Some(Instant::now());
+                self.spinner_elapsed = 0.0;
                 self.prompt_deadline = None;
                 self.phase = Phase::Checking;
                 self.note = None;
                 self.attempts += 1;
+                self.dirty = true;
             }
             Err(err) => {
                 tracing::error!("lock screen: starting the password check failed: {err}");
@@ -929,6 +1127,7 @@ impl LockScreen {
                 self.attempt_kind = Some(AttemptKind::Passwordless);
                 self.checking_len = 0;
                 self.checking_since = Some(Instant::now());
+                self.spinner_elapsed = 0.0;
                 self.prompt_deadline = None;
                 self.phase = Phase::Checking;
                 self.note = None;
@@ -949,6 +1148,7 @@ impl LockScreen {
         self.auth.abandon();
         self.clear_password();
         self.phase = Phase::Idle;
+        self.spinner_elapsed = 0.0;
         self.attempt_kind = None;
         self.active_prompt = None;
         self.checking_since = None;
@@ -977,6 +1177,7 @@ impl LockScreen {
                 AuthPoll::Event(AuthEvent::Prompt(prompt)) => {
                     self.phase = Phase::Idle;
                     self.checking_since = None;
+                    self.spinner_elapsed = 0.0;
                     self.checking_len = 0;
                     self.clear_password();
                     self.active_prompt = Some(prompt);
@@ -1014,6 +1215,7 @@ impl LockScreen {
         self.attempt_kind = None;
         self.active_prompt = None;
         self.prompt_deadline = None;
+        self.spinner_elapsed = 0.0;
         self.clear_password();
         if result.ok {
             self.phase = Phase::Unlocking;
@@ -1036,17 +1238,9 @@ impl LockScreen {
         self.reject(Note::Error(text));
     }
 
-    pub(super) fn field_prompt(&self) -> String {
-        if let Some(prompt) = &self.active_prompt {
-            let asked = prompt.message.trim_end_matches(':').trim();
-            if !asked.is_empty() {
-                return asked.to_string();
-            }
-            if !prompt.secret {
-                return t("Enter response").to_string();
-            }
-        }
-        self.look.custom_prompt().unwrap_or_else(|| t("Enter password")).to_string()
+    #[cfg(test)]
+    pub(super) fn field_prompt(&self) -> &str {
+        resolve_field_prompt(self.active_prompt.as_ref(), &self.look)
     }
 
     pub(super) fn is_secret_input(&self) -> bool {
@@ -1066,86 +1260,113 @@ impl LockScreen {
         crate::widgets::clock::shows_seconds(self.clock_pattern()) || crate::backdrop::widgets::passive::ticks_seconds(&self.look.cfg.widgets)
     }
 
-    fn time_strings(&self) -> (String, Option<String>) {
-        use chrono::Timelike as _;
-        let now = chrono::Local::now();
-        // The pattern already carries the 24-hour and leading-zero choices
-        // (`%H:%M`, `%I:%M`, `%-I:%M`) or the custom format.
-        let time = crate::widgets::clock::format_with(&now, &self.look.time_pattern, LOCK_TIME_FALLBACK);
-        if self.look.custom_time || self.clock_24h {
-            return (time, None);
-        }
-        let (pm, _) = now.hour12();
-        (time, Some(if pm { "PM".into() } else { "AM".into() }))
-    }
-
     /// The scrimmed, blurred wallpaper (or palette glow field) for one
     /// surface size, with anti-banding grain. Cached per size.
     fn background(&mut self, w: u32, h: u32) -> &Pixmap {
         let palette = &self.palette;
-        let wallpaper = &self.wallpaper;
         let solid = self.look.cfg.background == mandara_config::desktop::LockBackground::Color;
         let design = self.look.cfg.design;
         let dim = self.look.cfg.dim.clamp(0.0, 1.0);
-        let extra = material::extra_scrim(self.wallpaper_luma.filter(|_| self.look.cfg.design == mandara_config::desktop::LockDesign::MaterialYou));
-        self.backgrounds.entry((w, h)).or_insert_with(|| {
-            let backdrop = design.tokens().and_then(|tokens| Color::from_hex(tokens.backdrop).ok()).unwrap_or(palette.surface_dim);
-            // Sizes are clamped to ≥ 1 px, for which `Pixmap::new` cannot fail.
-            let mut pm = Pixmap::new(w.max(1), h.max(1)).expect("non-empty surface");
-            let (fw, fh) = (w as f32, h as f32);
-            {
-                let mut m = pm.as_mut();
-                m.fill(paint::skia(backdrop, 1.0));
-                match wallpaper {
-                    Some(img) => paint::image_cover(&mut m, img),
-                    None if solid => {}
-                    None => {
-                        paint::glow(&mut m, fw * 0.18, fh * 0.22, fw * 0.62, paint::skia(palette.primary, 0.34));
-                        paint::glow(&mut m, fw * 0.88, fh * 0.82, fw * 0.55, paint::skia(palette.tertiary, 0.28));
-                        paint::glow(&mut m, fw * 0.62, fh * 0.05, fw * 0.42, paint::skia(palette.accent_gradient_end, 0.22));
-                    }
+        let vignette = self.look.cfg.vignette();
+        let extra = material::extra_scrim(
+            self.wallpaper_luma
+                .filter(|_| design == mandara_config::desktop::LockDesign::MaterialYou),
+        );
+        let key = BackgroundKey {
+            size: (w, h),
+            wallpaper_rev: self.wallpaper_rev,
+            wallpaper_identity: pixmap_identity(self.wallpaper.as_ref()),
+            design,
+            solid,
+            dim_bits: dim.to_bits(),
+            vignette_bits: vignette.to_bits(),
+            extra_scrim_bits: extra.to_bits(),
+            surface_dim: palette.surface_dim,
+            primary: palette.primary,
+            tertiary: palette.tertiary,
+            accent_gradient_end: palette.accent_gradient_end,
+            primary_glow: palette.primary_glow,
+        };
+        self.background_visits = self.background_visits.wrapping_add(1);
+        let visit = self.background_visits;
+        if let Some(idx) = self.backgrounds.iter().position(|e| e.key == key) {
+            self.backgrounds[idx].last_used = visit;
+            return &self.backgrounds[idx].pixmap;
+        }
+        let backdrop = design
+            .tokens()
+            .and_then(|tokens| Color::from_hex(tokens.backdrop).ok())
+            .unwrap_or(palette.surface_dim);
+        // Sizes are clamped to ≥ 1 px, for which `Pixmap::new` cannot fail.
+        let mut pm = Pixmap::new(w.max(1), h.max(1)).expect("non-empty surface");
+        let (fw, fh) = (w as f32, h as f32);
+        {
+            let mut m = pm.as_mut();
+            m.fill(paint::skia(backdrop, 1.0));
+            match &self.wallpaper {
+                Some(img) => paint::image_cover(&mut m, img),
+                None if solid => {}
+                None => {
+                    paint::glow(&mut m, fw * 0.18, fh * 0.22, fw * 0.62, paint::skia(palette.primary, 0.34));
+                    paint::glow(&mut m, fw * 0.88, fh * 0.82, fw * 0.55, paint::skia(palette.tertiary, 0.28));
+                    paint::glow(&mut m, fw * 0.62, fh * 0.05, fw * 0.42, paint::skia(palette.accent_gradient_end, 0.22));
                 }
-                // Scrim: keeps text legible on any wallpaper, deeper toward
-                // the pill.
-                // `lock.dim` sets the scrim (default 0.35 → the original 0.34 → 0.66 ramp).
-                let scrim = paint::linear((0.0, 0.0), (0.0, fh), paint::skia(palette.surface_dim, dim * SCRIM_TOP), paint::skia(palette.surface_dim, (dim * SCRIM_BOTTOM).min(1.0)));
-                if let Some(rect) = tiny_skia::Rect::from_xywh(0.0, 0.0, fw, fh) {
-                    m.fill_rect(rect, &scrim, tiny_skia::Transform::identity(), None);
-                    if extra > 0.0 {
-                        m.fill_rect(rect, &paint::solid(palette.surface_dim, extra), tiny_skia::Transform::identity(), None);
-                    }
-                    let vignette = self.look.cfg.vignette();
-                    if vignette > 0.001
-                        && let Some(shader) = tiny_skia::RadialGradient::new(
-                            tiny_skia::Point::from_xy(0.0, 0.0),
-                            tiny_skia::Point::from_xy(0.0, 0.0),
-                            1.0,
-                            vec![
-                                tiny_skia::GradientStop::new(0.0, tiny_skia::Color::TRANSPARENT),
-                                tiny_skia::GradientStop::new(0.45, tiny_skia::Color::TRANSPARENT),
-                                tiny_skia::GradientStop::new(1.0, paint::skia(Color::hex("#000000"), vignette * 0.72)),
-                            ],
-                            tiny_skia::SpreadMode::Pad,
-                            tiny_skia::Transform::from_row(fw * 0.56, 0.0, 0.0, fh * 0.56, fw / 2.0, fh / 2.0),
-                        )
-                    {
-                        let vp = tiny_skia::Paint { shader, ..Default::default() };
-                        m.fill_rect(rect, &vp, tiny_skia::Transform::identity(), None);
-                    }
-                }
-                if design == mandara_config::desktop::LockDesign::Meridian {
-                    let wash = material::paper_wash(&pm, palette.surface_dim);
-                    if wash > 0.0 {
-                        pm.fill_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, fw, fh).expect("a sized surface"), &paint::solid(palette.surface_dim, wash), tiny_skia::Transform::identity(), None);
-                    }
-                }
-                let mut m = pm.as_mut();
-                // A faint primary bloom behind the clock.
-                paint::glow(&mut m, fw * 0.5, fh * 0.26, fw.min(fh) * 0.55, paint::skia(palette.primary_glow, 0.10));
-                paint::grain(&mut m, 0.015);
             }
-            pm
-        })
+            // Scrim: keeps text legible on any wallpaper, deeper toward
+            // the pill.
+            // `lock.dim` sets the scrim (default 0.35 → the original 0.34 → 0.66 ramp).
+            let scrim = paint::linear(
+                (0.0, 0.0),
+                (0.0, fh),
+                paint::skia(palette.surface_dim, dim * SCRIM_TOP),
+                paint::skia(palette.surface_dim, (dim * SCRIM_BOTTOM).min(1.0)),
+            );
+            if let Some(rect) = tiny_skia::Rect::from_xywh(0.0, 0.0, fw, fh) {
+                m.fill_rect(rect, &scrim, tiny_skia::Transform::identity(), None);
+                if extra > 0.0 {
+                    m.fill_rect(rect, &paint::solid(palette.surface_dim, extra), tiny_skia::Transform::identity(), None);
+                }
+                if vignette > 0.001
+                    && let Some(shader) = tiny_skia::RadialGradient::new(
+                        tiny_skia::Point::from_xy(0.0, 0.0),
+                        tiny_skia::Point::from_xy(0.0, 0.0),
+                        1.0,
+                        vec![
+                            tiny_skia::GradientStop::new(0.0, tiny_skia::Color::TRANSPARENT),
+                            tiny_skia::GradientStop::new(0.45, tiny_skia::Color::TRANSPARENT),
+                            tiny_skia::GradientStop::new(1.0, paint::skia(Color::hex("#000000"), vignette * 0.72)),
+                        ],
+                        tiny_skia::SpreadMode::Pad,
+                        tiny_skia::Transform::from_row(fw * 0.56, 0.0, 0.0, fh * 0.56, fw / 2.0, fh / 2.0),
+                    )
+                {
+                    let vp = tiny_skia::Paint { shader, ..Default::default() };
+                    m.fill_rect(rect, &vp, tiny_skia::Transform::identity(), None);
+                }
+            }
+            if design == mandara_config::desktop::LockDesign::Meridian {
+                let wash = material::paper_wash(&pm, palette.surface_dim);
+                if wash > 0.0 {
+                    pm.fill_rect(
+                        tiny_skia::Rect::from_xywh(0.0, 0.0, fw, fh).expect("a sized surface"),
+                        &paint::solid(palette.surface_dim, wash),
+                        tiny_skia::Transform::identity(),
+                        None,
+                    );
+                }
+            }
+            let mut m = pm.as_mut();
+            // A faint primary bloom behind the clock.
+            paint::glow(&mut m, fw * 0.5, fh * 0.26, fw.min(fh) * 0.55, paint::skia(palette.primary_glow, 0.10));
+            paint::grain(&mut m, 0.015);
+        }
+        if self.backgrounds.len() >= MAX_BACKGROUNDS
+            && let Some((oldest_idx, _)) = self.backgrounds.iter().enumerate().min_by_key(|(_, e)| e.last_used)
+        {
+            self.backgrounds.swap_remove(oldest_idx);
+        }
+        self.backgrounds.push(BackgroundEntry { key, pixmap: pm, last_used: visit });
+        &self.backgrounds.last().expect("background pushed").pixmap
     }
 
     /// Inside the grace window: any input unlocks (no password). Returns
@@ -1305,25 +1526,32 @@ impl LockApp for LockScreen {
         if let Some(rx) = &self.wallpaper_rx
             && let Ok((img, seed)) = rx.try_recv()
         {
-            // Material You: the colours come from the wallpaper.
             if let Some((seed, luma)) = seed {
+                // Material You: the colours come from the wallpaper.
                 self.palette = mandara_theme::material::palette_from_seed(seed, mandara_theme::SchemeVariant::TonalSpot, self.palette.is_dark);
                 self.wallpaper_luma = Some(luma);
+                self.widgets_input_rev = self.widgets_input_rev.wrapping_add(1);
             }
-            self.wallpaper = Some(img);
+            self.set_wallpaper(Some(img));
             self.wallpaper_rx = None;
-            self.backgrounds.clear();
             self.dirty = true;
         }
         if self.phase == Phase::Checking || self.active_prompt.is_some() {
             self.poll_attempt(now);
         }
-        let stamp = crate::widgets::clock::local_stamp(&chrono::Local::now(), self.ticks_seconds());
+        let stamp = Some(crate::widgets::clock::local_stamp(&chrono::Local::now(), self.ticks_seconds()));
         if stamp != self.stamp {
             self.stamp = stamp;
+            self.ensure_clock_text();
             self.dirty = true;
         }
         let dt = self.clock.tick(now);
+        if self.phase == Phase::Checking && !self.look.reduced_motion {
+            self.spinner_elapsed +=
+                dt * mandara_core::spring::time_scale() * mandara_core::spring::surface_speed();
+        } else {
+            self.spinner_elapsed = 0.0;
+        }
         let mut moving = false;
         self.morph.set_target(match self.phase {
             Phase::Idle => 0.0,
@@ -1343,7 +1571,11 @@ impl LockApp for LockScreen {
             _ => symbols::POP,
         };
         let popping = animate && self.is_secret_input() && (self.typed.last().is_some_and(|t| now.duration_since(*t) < symbol_window) || self.fades.active(now, animate));
-        self.animating = moving || popping || self.phase == Phase::Checking;
+        let was_animating = self.animating;
+        self.animating = moving || popping || (self.phase == Phase::Checking && !self.look.reduced_motion);
+        if was_animating && !self.animating {
+            self.dirty = true;
+        }
         if !self.animating {
             self.clock.idle();
         }
@@ -1366,6 +1598,68 @@ impl LockApp for LockScreen {
         self.dirty || self.animating
     }
 
+    fn surface_needs_redraw(&self, info: &SurfaceInfo) -> bool {
+        if !self.is_settled() || info.focused {
+            return self.needs_redraw();
+        }
+        let blank = self.look.cfg.blank_other_outputs && !self.demo;
+        let Some(entry) = self.output_scenes.iter().find(|e| e.matches_surface(info)) else {
+            return true;
+        };
+        let scene = &entry.scene;
+        if !scene.settled
+            || scene.key.meta.focused
+            || scene.key.meta.blank != blank
+            || scene.key.meta.logical_width != info.width
+            || scene.key.meta.logical_height != info.height
+            || scene.key.meta.scale_bits != info.scale.to_bits()
+            || scene.soft_alpha_bits != self.soft_alpha.to_bits()
+        {
+            return true;
+        }
+        if blank {
+            return false;
+        }
+        let Some(cached_clock) = self
+            .cached_clock
+            .as_ref()
+            .filter(|cached| self.clock_text_matches_current(cached))
+        else {
+            return true;
+        };
+        let surface_size = (scene.key.meta.width, scene.key.meta.height);
+        let widgets_rev = self.widgets.revision_for(surface_size);
+        let widgets_active = !self.look.cfg.widgets.items.is_empty()
+            || widgets_rev != 0
+            || self.widgets.is_active();
+        if widgets_active
+            && (self.look.cfg.widgets.items.is_empty()
+                || scene.widgets_synced != Some((self.stamp, self.widgets_input_rev, self.widgets.forecast_rev()))
+                || self.widgets.needs_spawn_for(surface_size))
+        {
+            return true;
+        }
+        !scene.key.matches_unfocused(
+            info,
+            self.demo,
+            self.rtl,
+            self.clock_24h,
+            mandara_i18n::language(),
+            &self.palette,
+            &self.fonts,
+            &self.look,
+            self.wallpaper_rev,
+            pixmap_identity(self.wallpaper.as_ref()),
+            self.wallpaper_luma.map(f32::to_bits),
+            widgets_rev,
+            (
+                cached_clock.time_text.as_str(),
+                cached_clock.ampm.as_deref(),
+                cached_clock.date_text.as_deref(),
+            ),
+        )
+    }
+
     fn drawn(&mut self) {
         self.dirty = false;
     }
@@ -1380,13 +1674,24 @@ impl LockApp for LockScreen {
             return ANIMATION_TICK;
         }
         let local = chrono::Local::now();
+        if let Some(stamp) = self.stamp
+            && crate::widgets::clock::local_stamp(&local, self.ticks_seconds()) != stamp
+        {
+            return Duration::ZERO;
+        }
         let mut wait = until_next_tick(local.second(), local.timestamp_subsec_millis(), self.ticks_seconds());
-        // The wallpaper arrives from another thread without waking us.
         if self.wallpaper_rx.is_some() {
+            // The wallpaper arrives from another thread without waking us.
             wait = wait.min(LOAD_POLL);
         }
         if self.look.cfg.widgets.items.iter().any(|w| w.enabled) {
             wait = wait.min(WIDGET_POLL);
+        }
+        if self.phase == Phase::Checking {
+            wait = wait.min(LOAD_POLL);
+            if let Some(since) = self.checking_since {
+                wait = wait.min((since + AUTH_TIMEOUT).saturating_duration_since(now));
+            }
         }
         if let Some(d) = self.prompt_deadline {
             wait = wait.min(d.saturating_duration_since(now));
@@ -1399,20 +1704,448 @@ impl LockApp for LockScreen {
 
     /// Keep authentication above public widgets and preserve blank secondary outputs.
     fn draw(&mut self, info: &SurfaceInfo, pm: &mut PixmapMut<'_>, now: Instant) {
-        let s = info.scale;
+        let full = DamageList::full(pm.width(), pm.height());
+        let _ = self.draw_region(info, pm, now, &full);
+    }
+
+    fn draw_region(
+        &mut self,
+        info: &SurfaceInfo,
+        pm: &mut PixmapMut<'_>,
+        now: Instant,
+        repair: &DamageList,
+    ) -> DamageList {
+        let (w, h) = (pm.width(), pm.height());
+        let full = DamageRect::full(w, h);
+        let full_list = DamageList::full(w, h);
+        self.scene_visits = self.scene_visits.wrapping_add(1);
+        let visit = self.scene_visits;
+        let scene_idx = self.output_scenes.iter().position(|e| e.matches_surface(info));
+
+        if !info.focused && self.look.cfg.blank_other_outputs && !self.demo {
+            // OLED care: other outputs stay black. Settled before the
+            // background is built, so these never cost a cached copy of it.
+            pm.fill(tiny_skia::Color::BLACK);
+            cache::apply_soft_tint_rect(pm, full, self.soft_alpha);
+            let settled = self.is_settled();
+            let meta = self.static_scene_meta(info, (w, h), false, true, None);
+            let owned_key = cache::StaticSceneKey::from_parts(
+                meta,
+                &self.palette,
+                &self.fonts,
+                &self.look,
+                &self.user.display,
+                ("", None, None),
+                "",
+            );
+            self.store_output_scene(
+                info,
+                cache::OutputScene {
+                    key: owned_key,
+                    soft_alpha_bits: self.soft_alpha.to_bits(),
+                    settled,
+                    layout: cache::SceneLayout::Unfocused,
+                    widgets_synced: None,
+                    patches: None,
+                    prev_auth_rect: DamageRect::EMPTY,
+                    prev_avatar_rect: DamageRect::EMPTY,
+                    prev_avatar_pose: None,
+                    last_used: visit,
+                },
+            );
+            return full_list;
+        }
+
+        if !self.is_settled() {
+            for entry in &mut self.output_scenes {
+                entry.scene.release_patches();
+                entry.scene.settled = false;
+                entry.scene.prev_auth_rect = DamageRect::EMPTY;
+                entry.scene.prev_avatar_rect = DamageRect::EMPTY;
+                entry.scene.prev_avatar_pose = None;
+            }
+            self.draw_uncached(info, pm, now);
+            return full_list;
+        }
+
+        self.ensure_clock_text();
+        let widgets_sync_key = (self.stamp, self.widgets_input_rev, self.widgets.forecast_rev());
+        let existing_look_matches = scene_idx.is_some_and(|idx| {
+            let scene = &self.output_scenes[idx].scene;
+            scene.key.look == self.look
+                && scene.key.palette == self.palette
+                && scene.key.meta.clock_24h == self.clock_24h
+                && scene.key.meta.lang == mandara_i18n::language()
+                && scene.key.meta.width == w
+                && scene.key.meta.height == h
+        });
+        let widgets_active = !self.look.cfg.widgets.items.is_empty()
+            || self.widgets.revision_for((w, h)) != 0
+            || self.widgets.is_active();
+        let widgets_need_update = widgets_active
+            && (self.look.cfg.widgets.items.is_empty()
+                || !existing_look_matches
+                || scene_idx.is_none_or(|idx| self.output_scenes[idx].scene.widgets_synced != Some(widgets_sync_key))
+                || self.widgets.pending());
+        if widgets_need_update {
+            self.widgets.update(&self.look.cfg.widgets, (w, h), &self.look.widget_fonts, &self.palette, self.clock_24h, true);
+        }
+
+        if !info.focused {
+            let clock = self.cached_clock.take().expect("clock text populated");
+            let clock_ref = (clock.time_text.as_str(), clock.ampm.as_deref(), clock.date_text.as_deref());
+            self.draw_uncached_with(info, pm, now, clock_ref, None);
+            let meta = self.static_scene_meta(info, (w, h), false, false, None);
+            let owned_key = cache::StaticSceneKey::from_parts(
+                meta,
+                &self.palette,
+                &self.fonts,
+                &self.look,
+                &self.user.display,
+                clock_ref,
+                "",
+            );
+            self.cached_clock = Some(clock);
+            self.store_output_scene(
+                info,
+                cache::OutputScene {
+                    key: owned_key,
+                    soft_alpha_bits: self.soft_alpha.to_bits(),
+                    settled: true,
+                    layout: cache::SceneLayout::Unfocused,
+                    widgets_synced: Some(widgets_sync_key),
+                    patches: None,
+                    prev_auth_rect: DamageRect::EMPTY,
+                    prev_avatar_rect: DamageRect::EMPTY,
+                    prev_avatar_pose: None,
+                    last_used: visit,
+                },
+            );
+            return full_list;
+        }
+
+        for (i, entry) in self.output_scenes.iter_mut().enumerate() {
+            if Some(i) != scene_idx {
+                entry.scene.release_patches();
+            }
+        }
+
+        let battery = self.battery_status(now);
+        let meta = self.static_scene_meta(info, (w, h), true, false, battery);
+        let (key_matches, was_settled, soft_unchanged) = match scene_idx {
+            Some(idx) => {
+                let clock = self.cached_clock.as_ref().expect("clock text populated");
+                let clock_ref = (clock.time_text.as_str(), clock.ampm.as_deref(), clock.date_text.as_deref());
+                let scene = &self.output_scenes[idx].scene;
+                (
+                    scene.key.matches(
+                        &meta,
+                        &self.palette,
+                        &self.fonts,
+                        &self.look,
+                        &self.user.display,
+                        clock_ref,
+                        &self.keyboard.layout,
+                    ),
+                    scene.settled,
+                    scene.soft_alpha_bits == self.soft_alpha.to_bits(),
+                )
+            }
+            None => (false, false, false),
+        };
+
+        if key_matches && was_settled && soft_unchanged {
+            let idx = scene_idx.expect("matched scene index");
+            let (layout, prev_auth_rect, prev_avatar_rect, prev_avatar_pose) = {
+                let scene = &self.output_scenes[idx].scene;
+                (
+                    scene.layout,
+                    scene.prev_auth_rect,
+                    scene.prev_avatar_rect,
+                    scene.prev_avatar_pose,
+                )
+            };
+            let (regions, new_avatar_pose) = match layout {
+                cache::SceneLayout::Material(ml) => self.material_dynamic_regions(info, (w, h), &ml, prev_avatar_pose),
+                cache::SceneLayout::Lower(ll) => (self.lower_dynamic_regions(&ll, (w, h)), None),
+                cache::SceneLayout::Unfocused => (cache::DynamicRegions::default(), None),
+            };
+            let plan = regions.plan_frame(prev_auth_rect, prev_avatar_rect, repair, (w, h));
+            let can_partial = self.output_scenes[idx]
+                .scene
+                .patches
+                .as_ref()
+                .is_some_and(|patches| patches.covers_all(&plan.paint_list));
+            if can_partial {
+                let mut patches = self.output_scenes[idx]
+                    .scene
+                    .patches
+                    .take()
+                    .expect("verified patches");
+                patches.blit_all(pm, &plan.paint_list);
+                match layout {
+                    cache::SceneLayout::Material(ml) => {
+                        let tonal = crate::components::tonal::Tonal::of(&self.palette);
+                        if plan.draw_avatar {
+                            self.draw_material_avatar(pm, &ml, 1.0, &tonal);
+                        }
+                        if plan.draw_auth {
+                            self.draw_material_auth(info, pm, now, &ml, 1.0, &tonal);
+                        }
+                    }
+                    cache::SceneLayout::Lower(ll) => {
+                        if plan.draw_auth {
+                            self.draw_lower_dynamic(
+                                pm,
+                                now,
+                                &ll,
+                                1.0,
+                                Some(RestingPillCtx {
+                                    slot: &mut patches.resting_pill,
+                                    paint_list: &plan.paint_list,
+                                }),
+                            );
+                        }
+                    }
+                    cache::SceneLayout::Unfocused => {}
+                }
+                for &rect in plan.paint_list.as_slice() {
+                    cache::apply_soft_tint_rect(pm, rect, self.soft_alpha);
+                }
+                let idle = self.is_idle_at_rest();
+                let scene = &mut self.output_scenes[idx].scene;
+                scene.prev_auth_rect = regions.auth;
+                scene.prev_avatar_rect = regions.avatar;
+                scene.prev_avatar_pose = new_avatar_pose;
+                scene.widgets_synced = Some(widgets_sync_key);
+                scene.last_used = visit;
+                scene.patches = if idle { None } else { Some(patches) };
+                return plan.current_damage;
+            }
+        }
+
+        let (prev_auth_rect, prev_avatar_rect, prev_avatar_pose) = if key_matches && was_settled {
+            let scene = &self.output_scenes[scene_idx.expect("matched scene index")].scene;
+            (scene.prev_auth_rect, scene.prev_avatar_rect, scene.prev_avatar_pose)
+        } else {
+            (DamageRect::EMPTY, DamageRect::EMPTY, None)
+        };
+
+        let clock = self.cached_clock.take().expect("clock text populated");
+        let clock_ref = (clock.time_text.as_str(), clock.ampm.as_deref(), clock.date_text.as_deref());
+        let layout = {
+            let bg = self.background(w, h);
+            pm.data_mut().copy_from_slice(bg.data());
+            self.widgets.draw(pm, 1.0);
+            if self.look.cfg.design == mandara_config::desktop::LockDesign::MaterialYou {
+                match self.draw_material_static(info, pm, (0.0, 1.0, 1.0), clock_ref, battery) {
+                    Some(ml) => cache::SceneLayout::Material(ml),
+                    None => cache::SceneLayout::Unfocused,
+                }
+            } else if self.look.cfg.design.tokens().is_some() {
+                match self.draw_design_static(info, pm, (0.0, 1.0), clock_ref, battery) {
+                    Some(ll) => cache::SceneLayout::Lower(ll),
+                    None => cache::SceneLayout::Unfocused,
+                }
+            } else {
+                match self.draw_mandara_static(info, pm, (0.0, 1.0), clock_ref, battery) {
+                    Some(ll) => cache::SceneLayout::Lower(ll),
+                    None => cache::SceneLayout::Unfocused,
+                }
+            }
+        };
+        let owned_key = cache::StaticSceneKey::from_parts(
+            meta,
+            &self.palette,
+            &self.fonts,
+            &self.look,
+            &self.user.display,
+            clock_ref,
+            &self.keyboard.layout,
+        );
+        self.cached_clock = Some(clock);
+
+        let (regions, new_avatar_pose) = match layout {
+            cache::SceneLayout::Material(ml) => self.material_dynamic_regions(info, (w, h), &ml, prev_avatar_pose),
+            cache::SceneLayout::Lower(ll) => (self.lower_dynamic_regions(&ll, (w, h)), None),
+            cache::SceneLayout::Unfocused => (cache::DynamicRegions::default(), None),
+        };
+        let plan = regions.plan_frame(prev_auth_rect, prev_avatar_rect, repair, (w, h));
+
+        let mut patches = if self.is_idle_at_rest() {
+            None
+        } else {
+            let existing = if key_matches && was_settled {
+                scene_idx.and_then(|idx| self.output_scenes[idx].scene.patches.take())
+            } else {
+                None
+            };
+            let mut active_bounds = DamageList::EMPTY;
+            active_bounds.push(regions.auth.union(prev_auth_rect).clamp(w, h));
+            if !regions.avatar.is_empty() || !prev_avatar_rect.is_empty() {
+                active_bounds.push(regions.avatar.union(prev_avatar_rect).clamp(w, h));
+            }
+            if let Some(existing_patches) = existing.filter(|p| p.covers_all(&active_bounds)) {
+                Some(existing_patches)
+            } else {
+                let auth_env = match layout {
+                    cache::SceneLayout::Material(ml) => self.material_auth_envelope(info, (w, h), &ml),
+                    cache::SceneLayout::Lower(ll) => self.lower_auth_envelope(&ll, (w, h)),
+                    cache::SceneLayout::Unfocused => DamageRect::EMPTY,
+                };
+                let auth_rect = auth_env.union(regions.auth).union(prev_auth_rect).clamp(w, h);
+                let avatar_env = match layout {
+                    cache::SceneLayout::Material(ml) => Self::material_avatar_envelope(info, (w, h), &ml),
+                    _ => None,
+                };
+                cache::Patch::capture(pm, auth_rect).map(|auth_bg| cache::StaticPatches {
+                    auth_bg,
+                    avatar_bg: avatar_env.and_then(|r| cache::Patch::capture(pm, r)),
+                    resting_pill: None,
+                })
+            }
+        };
+
+        match layout {
+            cache::SceneLayout::Material(ml) => {
+                let tonal = crate::components::tonal::Tonal::of(&self.palette);
+                self.draw_material_avatar(pm, &ml, 1.0, &tonal);
+                self.draw_material_auth(info, pm, now, &ml, 1.0, &tonal);
+            }
+            cache::SceneLayout::Lower(ll) => {
+                let resting_ctx = patches.as_mut().map(|p| RestingPillCtx {
+                    slot: &mut p.resting_pill,
+                    paint_list: &full_list,
+                });
+                self.draw_lower_dynamic(pm, now, &ll, 1.0, resting_ctx);
+            }
+            cache::SceneLayout::Unfocused => {}
+        }
+        cache::apply_soft_tint_rect(pm, full, self.soft_alpha);
+
+        self.store_output_scene(
+            info,
+            cache::OutputScene {
+                key: owned_key,
+                soft_alpha_bits: self.soft_alpha.to_bits(),
+                settled: true,
+                layout,
+                widgets_synced: Some(widgets_sync_key),
+                patches,
+                prev_auth_rect: regions.auth,
+                prev_avatar_rect: regions.avatar,
+                prev_avatar_pose: new_avatar_pose,
+                last_used: visit,
+            },
+        );
+
+        if key_matches
+            && was_settled
+            && soft_unchanged
+            && repair.contains_rect(full)
+            && !plan.current_damage.is_empty()
+        {
+            plan.current_damage
+        } else {
+            full_list
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct LowerLayout {
+    pub fw: f32,
+    pub fh: f32,
+    pub cx: f32,
+    pub s: f32,
+    pub unit: f32,
+    pub show_avatar: bool,
+    pub custom: Option<design::Layout>,
+    pub card_top: f32,
+    pub avatar_radius: f32,
+    pub pw: f32,
+    pub ph: f32,
+    pub py: f32,
+    pub radius: f32,
+}
+
+struct RestingPillCtx<'a> {
+    slot: &'a mut Option<cache::RestingPillPatch>,
+    paint_list: &'a DamageList,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum LowerStatusKind {
+    Error,
+    Info,
+    Checking,
+}
+
+pub(super) fn resolve_field_prompt<'a>(active_prompt: Option<&'a PamPrompt>, look: &'a look::LockLook) -> &'a str {
+    if let Some(prompt) = active_prompt {
+        let asked = prompt.message.trim_end_matches(':').trim();
+        if !asked.is_empty() {
+            return asked;
+        }
+        if !prompt.secret {
+            return t("Enter response");
+        }
+    }
+    look.custom_prompt().unwrap_or_else(|| t("Enter password"))
+}
+
+fn lower_note_room(lower: &LowerLayout, design: mandara_config::desktop::LockDesign) -> f32 {
+    let edge_room = (2.0 * (lower.cx.min(lower.fw - lower.cx) - 24.0 * lower.s)).max(0.0);
+    match lower.custom {
+        Some(layout) if design != mandara_config::desktop::LockDesign::Meridian => {
+            (layout.card_width - 24.0 * lower.unit).max(lower.pw).min(edge_room)
+        }
+        _ => edge_room,
+    }
+}
+
+fn resolve_lower_status(note: &Option<Note>, phase: Phase) -> Option<(LowerStatusKind, &str)> {
+    match note {
+        Some(Note::Error(m)) => Some((LowerStatusKind::Error, m.as_str())),
+        Some(Note::Info(m)) => Some((LowerStatusKind::Info, m.as_str())),
+        None if phase == Phase::Checking => Some((LowerStatusKind::Checking, t("Checking…"))),
+        None => None,
+    }
+}
+
+impl LockScreen {
+    fn draw_uncached(&mut self, info: &SurfaceInfo, pm: &mut PixmapMut<'_>, now: Instant) {
         let (w, h) = (pm.width(), pm.height());
         if !info.focused && self.look.cfg.blank_other_outputs && !self.demo {
             // OLED care: other outputs stay black. Settled before the
             // background is built, so these never cost a cached copy of it.
             pm.fill(tiny_skia::Color::BLACK);
-            apply_soft_tint(pm, self.soft_alpha);
+            cache::apply_soft_tint_rect(pm, DamageRect::full(w, h), self.soft_alpha);
             return;
         }
+        self.ensure_clock_text();
+        let battery = if info.focused { self.battery_status(now) } else { None };
+        // Clock + date.
+        self.widgets.update(&self.look.cfg.widgets, (w, h), &self.look.widget_fonts, &self.palette, self.clock_24h, true);
+        let clock = self.cached_clock.take().expect("clock text populated");
+        let clock_ref = (clock.time_text.as_str(), clock.ampm.as_deref(), clock.date_text.as_deref());
+        self.draw_uncached_with(info, pm, now, clock_ref, battery);
+        self.cached_clock = Some(clock);
+    }
+
+    fn draw_uncached_with(
+        &mut self,
+        info: &SurfaceInfo,
+        pm: &mut PixmapMut<'_>,
+        now: Instant,
+        clock_text: (&str, Option<&str>, Option<&str>),
+        battery: Option<(u8, bool)>,
+    ) {
+        let s = info.scale;
+        let (w, h) = (pm.width(), pm.height());
+        let full = DamageRect::full(w, h);
         let bg = self.background(w, h);
         pm.data_mut().copy_from_slice(bg.data());
-        let p = self.palette.clone();
-        let (fw, fh) = (w as f32, h as f32);
-        let cx = fw / 2.0;
         let reveal = self.reveal.value().clamp(0.0, 1.2);
         let exit = self.exit.value().clamp(0.0, 1.0);
         let presence = (reveal.min(1.0) * (1.0 - exit)).clamp(0.0, 1.0);
@@ -1420,78 +2153,119 @@ impl LockApp for LockScreen {
         // a real lock keeps its opaque backdrop and fades only the content.
         let alpha = if self.demo { 1.0 } else { presence };
         let lift = (1.0 - reveal) * 28.0 * s - exit * 22.0 * s;
-        let logical_h = info.height as f32;
 
-        // Clock + date.
-        self.widgets.update(&self.look.cfg.widgets, (w, h), &self.look.widget_fonts, &p, self.clock_24h, true);
         self.widgets.draw(pm, alpha);
         if self.look.cfg.design == mandara_config::desktop::LockDesign::MaterialYou {
-            self.draw_material(info, pm, now);
-            apply_soft_tint(pm, self.soft_alpha);
+            self.draw_material(info, pm, now, clock_text, battery);
+            cache::apply_soft_tint_rect(pm, full, self.soft_alpha);
             return;
         }
         if self.look.cfg.design.tokens().is_some() {
-            self.draw_design(info, pm, now, (lift, alpha, presence));
-            apply_soft_tint(pm, self.soft_alpha);
+            self.draw_design(info, pm, now, (lift, alpha, presence), clock_text, battery);
+            cache::apply_soft_tint_rect(pm, full, self.soft_alpha);
             return;
         }
+        if let Some(lower) = self.draw_mandara_static(info, pm, (lift, alpha), clock_text, battery) {
+            self.draw_lower_dynamic(pm, now, &lower, alpha, None);
+        }
+        if self.demo {
+            paint::fade(pm, presence);
+        }
+        cache::apply_soft_tint_rect(pm, full, self.soft_alpha);
+    }
+
+    fn draw_mandara_static(
+        &mut self,
+        info: &SurfaceInfo,
+        pm: &mut PixmapMut<'_>,
+        (lift, alpha): (f32, f32),
+        (time, ampm, date): (&str, Option<&str>, Option<&str>),
+        battery: Option<(u8, bool)>,
+    ) -> Option<LowerLayout> {
+        let s = info.scale;
+        let p = self.palette.clone();
+        let (fw, fh) = (pm.width() as f32, pm.height() as f32);
+        let cx = fw / 2.0;
+        let logical_h = info.height as f32;
         // One unit = a logical px on a 1080 px tall screen, in physical px.
         let unit = L::scale(logical_h) * s;
         let clock_size = L::CLOCK_SIZE * unit * self.look.cfg.clock_scale() * if self.look.compact() { COMPACT_CLOCK } else { 1.0 };
-        let (time, ampm) = self.time_strings();
         let stacked = self.look.stacked() && !self.look.custom_time;
         // The date sits over the clock, as on the login screen.
-        self.draw_date(pm, cx, L::DATE_TOP * unit + lift, alpha, unit);
+        self.draw_date(pm, date, cx, L::DATE_TOP * unit + lift, alpha, unit);
         let display = self.fonts.display.clone();
         let clock_font = Font { family: &display, size: clock_size, weight: if stacked { STACK_WEIGHT } else { L::CLOCK_WEIGHT }, tabular: true, tracking: -0.01 };
         let clock_y = L::CLOCK_TOP * unit + lift;
         if stacked {
             // Hours over minutes, centred; the date follows the block.
-            let (hours, minutes) = time.split_once(':').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((time.clone(), String::new()));
+            let (hours, minutes) = time.split_once(':').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((time.to_string(), String::new()));
             let (_, line_h) = self.text.measure(&hours, &clock_font);
             paint::glow(pm, cx, clock_y + line_h, line_h, paint::skia(p.primary_glow, 0.14 * alpha));
             self.draw_clock_text(pm, &hours, &clock_font, cx, clock_y, p.on_surface, alpha, false);
             self.draw_clock_text(pm, &minutes, &clock_font, cx, clock_y + line_h * STACK_LINE, p.primary, alpha, true);
             let th = line_h * (1.0 + STACK_LINE);
             self.draw_info(pm, cx, clock_y + th * 0.98, alpha, s, f32::INFINITY);
-            if !info.focused {
-                if self.demo {
-                    paint::fade(pm, presence);
-                }
-                apply_soft_tint(pm, self.soft_alpha);
-                return;
+        } else {
+            let (tw, th) = self.text.measure(time, &clock_font);
+            let ui_font = self.fonts.ui.clone();
+            let ampm_font = Font { family: &ui_font, size: clock_size * 0.2, weight: 500, tabular: false, tracking: 0.06 };
+            let ampm_w = ampm.map(|a| self.text.measure(a, &ampm_font).0 + 10.0 * s).unwrap_or(0.0);
+            let clock_x = cx - (tw + ampm_w) / 2.0;
+            // Soft glow behind the digits.
+            paint::glow(pm, cx, clock_y + th * 0.5, tw * 0.7, paint::skia(p.primary_glow, 0.14 * alpha));
+            self.draw_clock_text_at(pm, time, &clock_font, clock_x, clock_y, p.on_surface, alpha, false);
+            if let Some(a) = ampm {
+                self.text.draw(pm, a, &ampm_font, clock_x + tw + 10.0 * s, clock_y + th * 0.62, p.on_surface_variant, alpha);
             }
-            self.draw_lower(info, pm, now, (fw, fh, cx, lift, alpha, presence, s, unit));
-            apply_soft_tint(pm, self.soft_alpha);
-            return;
+            self.draw_info(pm, cx, clock_y + th * 0.98, alpha, s, f32::INFINITY);
         }
-        let (tw, th) = self.text.measure(&time, &clock_font);
-        let ui_font = self.fonts.ui.clone();
-        let ampm_font = Font { family: &ui_font, size: clock_size * 0.2, weight: 500, tabular: false, tracking: 0.06 };
-        let ampm_w = ampm.as_ref().map(|a| self.text.measure(a, &ampm_font).0 + 10.0 * s).unwrap_or(0.0);
-        let clock_x = cx - (tw + ampm_w) / 2.0;
-        // Soft glow behind the digits.
-        paint::glow(pm, cx, clock_y + th * 0.5, tw * 0.7, paint::skia(p.primary_glow, 0.14 * alpha));
-        self.draw_clock_text_at(pm, &time, &clock_font, clock_x, clock_y, p.on_surface, alpha, false);
-        if let Some(a) = &ampm {
-            self.text.draw(pm, a, &ampm_font, clock_x + tw + 10.0 * s, clock_y + th * 0.62, p.on_surface_variant, alpha);
-        }
-        self.draw_info(pm, cx, clock_y + th * 0.98, alpha, s, f32::INFINITY);
-
         if !info.focused {
-            if self.demo {
-                paint::fade(pm, presence);
-            }
-            apply_soft_tint(pm, self.soft_alpha);
-            return;
+            return None;
         }
-        self.draw_lower(info, pm, now, (fw, fh, cx, lift, alpha, presence, s, unit));
-        apply_soft_tint(pm, self.soft_alpha);
+        let lower = self.lower_layout(fw, fh, cx, lift, s, unit);
+        self.draw_lower_static(pm, &lower, alpha, battery);
+        Some(lower)
     }
 
-}
-
-impl LockScreen {
+    fn lower_layout(
+        &self,
+        fw: f32,
+        fh: f32,
+        cx: f32,
+        lift: f32,
+        s: f32,
+        unit: f32,
+    ) -> LowerLayout {
+        let show_avatar = self.look.cfg.show_avatar && self.look.cfg.design != mandara_config::desktop::LockDesign::Meridian;
+        let custom = design::layout_for(self.look.cfg.design, fw, fh, s, unit, self.rtl, show_avatar, self.look.cfg.field_width());
+        let tokens = self.look.cfg.design.tokens();
+        let default_card_top = fh / 2.0 + (L::CARD_CENTER - L::card_height(show_avatar) / 2.0) * unit + lift * 0.6;
+        let card_top = custom.map_or(default_card_top, |layout| layout.top + lift * 0.6);
+        let avatar_radius = tokens.map_or(L::AVATAR, |tokens| tokens.avatar) / 2.0 * unit;
+        let pw = custom.map_or_else(
+            || (self.look.cfg.field_width() * unit).min(fw - 48.0 * s).max(160.0 * s),
+            |layout| layout.field_width,
+        );
+        let ph = tokens.map_or(L::FIELD_H, |tokens| tokens.field_height) * unit;
+        let py = fh / 2.0 + (L::FIELD_CENTER - L::FIELD_H / 2.0) * unit + lift * 0.6;
+        let py = custom.map_or(py, |layout| layout.field_y + lift * 0.6);
+        let radius = tokens.map_or(ph / 2.0, |tokens| tokens.card_radius.min(tokens.field_height / 2.0) * unit);
+        LowerLayout {
+            fw,
+            fh,
+            cx,
+            s,
+            unit,
+            show_avatar,
+            custom,
+            card_top,
+            avatar_radius,
+            pw,
+            ph,
+            py,
+            radius,
+        }
+    }
     /// Renders clock text centered on `cx` according to `lock.clock_color`.
     #[expect(clippy::too_many_arguments, reason = "clock coordinates, palette default and gradient direction")]
     pub(super) fn draw_clock_text(&mut self, pm: &mut PixmapMut<'_>, text: &str, font: &Font<'_>, cx: f32, y: f32, default_color: Color, alpha: f32, reverse_gradient: bool) -> (f32, f32) {
@@ -1525,36 +2299,37 @@ impl LockScreen {
         }
     }
 
-    pub(super) fn draw_field_input(&mut self, pm: &mut PixmapMut<'_>, (left, right, cy): (f32, f32, f32), text_px: f32, p: &MandaraPalette, alpha: f32, now: Instant) {
+    pub(super) fn draw_field_input(&mut self, pm: &mut PixmapMut<'_>, (left, right, cy): (f32, f32, f32), text_px: f32, alpha: f32, now: Instant) {
         if self.is_secret_input() || self.phase != Phase::Idle {
-            self.draw_password_symbols(pm, (left, right, cy), text_px, p, alpha, now);
+            self.draw_password_symbols(pm, (left, right, cy), text_px, alpha, now);
             return;
         }
         if self.password.is_empty() {
             return;
         }
-        let ui = self.fonts.ui.clone();
-        let font = Font { family: &ui, size: text_px, weight: 400, tabular: false, tracking: 0.0 };
+        let Self { fonts, text, password, palette, rtl, .. } = self;
+        let font = Font { family: &fonts.ui, size: text_px, weight: 400, tabular: false, tracking: 0.0 };
         let room = (right - left).max(0.0);
-        let text = self.password.as_str();
-        let shown = if self.text.measure_once(text, &font).0 <= room {
-            text
+        let input = password.as_str();
+        let shown = if text.measure_once(input, &font).0 <= room {
+            input
         } else {
-            let starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-            let pos = starts.partition_point(|&idx| self.text.measure_once(&text[idx..], &font).0 > room);
-            starts.get(pos).map_or("", |&idx| &text[idx..])
+            let starts: Vec<usize> = input.char_indices().map(|(i, _)| i).collect();
+            let pos = starts.partition_point(|&idx| text.measure_once(&input[idx..], &font).0 > room);
+            starts.get(pos).map_or("", |&idx| &input[idx..])
         };
         if shown.is_empty() {
             return;
         }
-        let (tw, th) = self.text.measure_once(shown, &font);
-        let x = if self.rtl { right - tw } else { left };
-        self.text.draw_once(pm, shown, &font, x, cy - th / 2.0, p.on_surface, alpha);
+        let (tw, th) = text.measure_once(shown, &font);
+        let x = if *rtl { right - tw } else { left };
+        text.draw_once(pm, shown, &font, x, cy - th / 2.0, palette.on_surface, alpha);
     }
 
     /// Renders masked password characters in the field, shared across all
     /// lock-screen designs: `dots`, `shapes`, or `shapes-to-dots` morph.
-    pub(super) fn draw_password_symbols(&mut self, pm: &mut PixmapMut<'_>, (left, right, cy): (f32, f32, f32), text_px: f32, p: &MandaraPalette, alpha: f32, now: Instant) {
+    pub(super) fn draw_password_symbols(&mut self, pm: &mut PixmapMut<'_>, (left, right, cy): (f32, f32, f32), text_px: f32, alpha: f32, now: Instant) {
+        let on_surface = self.palette.on_surface;
         let n = self.dots_visible();
         let left = left.round();
         let width = right.round() - left;
@@ -1563,7 +2338,7 @@ impl LockScreen {
         let hold = self.look.password_shape_hold();
         let dot_d = (text_px * symbols::DOT_EM).round();
         let animate = self.animate_symbols();
-        let elapsed = now.duration_since(self.started).as_secs_f32();
+        let elapsed = self.spinner_elapsed;
         let checking = self.phase == Phase::Checking;
         let seed = self.symbol_seed;
         let draw_path = |pm: &mut PixmapMut<'_>, x: f32, path: &tiny_skia::Path, d: f32, scale: f32, opacity: f32, slot: usize| {
@@ -1571,7 +2346,7 @@ impl LockScreen {
             let k = d * scale.max(0.0);
             let (cx, sy) = (x + row.size / 2.0, cy.round());
             let tr = tiny_skia::Transform::from_row(k, 0.0, 0.0, k, cx - k / 2.0, sy - k / 2.0);
-            pm.fill_path(path, &paint::solid(p.on_surface, alpha * opacity * wave), tiny_skia::FillRule::Winding, tr, None);
+            pm.fill_path(path, &paint::solid(on_surface, alpha * opacity * wave), tiny_skia::FillRule::Winding, tr, None);
         };
         let first = row.first_shown(n);
         for ix in first..n {
@@ -1644,18 +2419,13 @@ impl LockScreen {
     }
 
     /// The date line over the clock.
-    fn draw_date(&mut self, pm: &mut PixmapMut<'_>, cx: f32, y: f32, alpha: f32, unit: f32) {
-        if !self.look.cfg.show_date {
+    fn draw_date(&mut self, pm: &mut PixmapMut<'_>, date: Option<&str>, cx: f32, y: f32, alpha: f32, unit: f32) {
+        let Some(date) = date else {
             return;
-        }
-        let p = self.palette.clone();
-        let now = chrono::Local::now();
-        let date = match &self.look.date_pattern {
-            Some(pattern) => crate::widgets::clock::format_with(&now, pattern, t("%A, %-d %B")),
-            None => crate::widgets::clock::localized(&now, t("%A, %-d %B")),
         };
+        let p = self.palette.clone();
         let date_font = Font { family: &self.fonts.ui, size: L::DATE_SIZE * unit, weight: L::DATE_WEIGHT, tabular: true, tracking: 0.0 };
-        self.text.draw_centered(pm, &date, &date_font, cx, y, p.on_surface, alpha * 0.9);
+        self.text.draw_centered(pm, date, &date_font, cx, y, p.on_surface, alpha * 0.9);
     }
 
     /// The info line (weather · now playing · notifications) under the
@@ -1678,21 +2448,22 @@ impl LockScreen {
     }
 
     /// Avatar, name, password pill, status and footer (focused output).
-    #[allow(clippy::type_complexity)]
-    fn draw_lower(&mut self, info: &SurfaceInfo, pm: &mut PixmapMut<'_>, now: Instant, (fw, fh, cx, lift, alpha, presence, s, unit): (f32, f32, f32, f32, f32, f32, f32, f32)) {
+    fn draw_lower_static(
+        &mut self,
+        pm: &mut PixmapMut<'_>,
+        lower: &LowerLayout,
+        alpha: f32,
+        battery: Option<(u8, bool)>,
+    ) {
         let p = self.palette.clone();
-        let _ = info;
-
-        // Avatar with accent rim and glow.
-        let show_avatar = self.look.cfg.show_avatar && self.look.cfg.design != mandara_config::desktop::LockDesign::Meridian;
-        let card_top = fh / 2.0 + (L::CARD_CENTER - L::card_height(show_avatar) / 2.0) * unit + lift * 0.6;
-        let custom = design::layout_for(self.look.cfg.design, fw, fh, s, unit, self.rtl, show_avatar, self.look.cfg.field_width());
+        let (fw, fh, cx, s, unit) = (lower.fw, lower.fh, lower.cx, lower.s, lower.unit);
         let tokens = self.look.cfg.design.tokens();
-        let card_top = custom.map_or(card_top, |layout| layout.top + lift * 0.6);
-        let r = tokens.map_or(L::AVATAR, |tokens| tokens.avatar) / 2.0 * unit;
+        let card_top = lower.card_top;
+        let r = lower.avatar_radius;
         let ay = card_top + r;
         let avatar_shape = self.look.cfg.avatar_shape;
-        if show_avatar {
+        // Avatar with accent rim and glow.
+        if lower.show_avatar {
             paint::glow(pm, cx, ay, r * 2.4, paint::skia(p.primary_glow, 0.28 * alpha));
             let shadow_radius = match avatar_shape {
                 mandara_config::desktop::LockAvatarShape::Circle => r,
@@ -1719,148 +2490,9 @@ impl LockScreen {
 
         let name_font = Font { family: &self.fonts.ui, size: tokens.map_or(L::NAME_SIZE, |tokens| tokens.name) * unit, weight: 600, tabular: false, tracking: 0.0 };
         // Without the avatar the card is just the name.
-        let name_y = if show_avatar { ay + r + L::NAME_GAP * unit } else { card_top };
+        let name_y = if lower.show_avatar { ay + r + L::NAME_GAP * unit } else { card_top };
         let heading = self.look.resolved_greeting(&self.user.display);
-        self.text.draw_centered(pm, &heading, &name_font, custom.map_or(cx, |layout| layout.name_x), name_y, p.on_surface, alpha);
-
-        // The password field.
-        let pw = custom.map_or_else(
-            || (self.look.cfg.field_width() * unit).min(fw - 48.0 * s).max(160.0 * s),
-            |layout| layout.field_width,
-        );
-        let ph = tokens.map_or(L::FIELD_H, |tokens| tokens.field_height) * unit;
-        let px = cx - pw / 2.0 + self.shake.value() * s;
-        let py = fh / 2.0 + (L::FIELD_CENTER - L::FIELD_H / 2.0) * unit + lift * 0.6;
-        let py = custom.map_or(py, |layout| layout.field_y + lift * 0.6);
-        let radius = tokens.map_or(ph / 2.0, |tokens| tokens.card_radius.min(tokens.field_height / 2.0) * unit);
-        let pill = paint::rounded_rect(px, py, pw, ph, radius);
-        let n = self.dots_visible();
-        let active = n > 0 || self.phase != Phase::Idle;
-        let flash = self.flash.value().clamp(0.0, 1.0);
-        let error = matches!(self.note, Some(Note::Error(_)));
-        let underline_ink = if flash > 0.01 {
-            p.primary.mix(p.urgent_coral, flash)
-        } else if error {
-            p.urgent_coral
-        } else if active {
-            p.primary
-        } else {
-            p.outline
-        };
-        if self.look.cfg.design == mandara_config::desktop::LockDesign::Meridian {
-            paint::fill(pm, &paint::rounded_rect(px, py + ph, pw, unit, 0.0), &paint::solid(p.primary, alpha));
-        } else {
-            match self.look.cfg.field_style {
-                mandara_config::desktop::LockFieldStyle::Glass => {
-                    if tokens.is_some() {
-                        paint::fill(pm, &pill, &paint::solid(p.surface_dim, alpha));
-                        paint::stroke(pm, &pill, &paint::solid(p.outline, alpha * 0.5), unit);
-                    } else {
-                        paint::soft_shadow(pm, px, py, pw, ph, radius, 18.0 * s, 0.32 * alpha);
-                        paint::fill(pm, &pill, &paint::solid(p.surface_container_high, 0.58 * alpha));
-                        let sheen = paint::linear((px, py), (px, py + ph), paint::skia(Color::hex("#ffffff"), 0.07 * alpha), paint::skia(Color::hex("#ffffff"), 0.0));
-                        paint::fill(pm, &pill, &sheen);
-                        paint::glass_rim(pm, &pill, px, py, pw, ph, p.specular_rim_light, p.specular_rim_shadow, alpha, 1.0 * s);
-                    }
-                }
-                mandara_config::desktop::LockFieldStyle::Solid => {
-                    paint::soft_shadow(pm, px, py, pw, ph, radius, 14.0 * s, 0.24 * alpha);
-                    paint::fill(pm, &pill, &paint::solid(p.surface_container, 0.94 * alpha));
-                    paint::stroke(pm, &pill, &paint::solid(p.outline, 0.55 * alpha), 1.0 * s);
-                }
-                mandara_config::desktop::LockFieldStyle::Outlined => {
-                    paint::fill(pm, &pill, &paint::solid(p.surface_container_high, 0.22 * alpha));
-                    paint::stroke(pm, &pill, &paint::solid(if active { p.primary } else { p.outline }, 0.85 * alpha), 1.5 * s);
-                }
-                mandara_config::desktop::LockFieldStyle::Underline => {
-                    paint::fill(pm, &paint::rounded_rect(px, py + ph - 2.0 * s, pw, 2.0 * s, s), &paint::solid(underline_ink, alpha));
-                }
-            }
-        }
-        if flash > 0.01 && self.look.cfg.field_style != mandara_config::desktop::LockFieldStyle::Underline {
-            paint::stroke(pm, &pill, &paint::solid(p.urgent_coral, flash * alpha), 1.6 * s);
-        }
-
-        // Trailing button: lock glyph → arrow → spinner.
-        let bx = px + pw - ph / 2.0;
-        let by = py + ph / 2.0;
-        let br = ph / 2.0 - 6.0 * s;
-        if active {
-            let grad = paint::linear((bx - br, by - br), (bx + br, by + br), paint::skia(p.accent_gradient_start, alpha), paint::skia(p.accent_gradient_end, alpha));
-            paint::fill(pm, &paint::circle(bx, by, br), &grad);
-        }
-        let ink = if active { p.on_primary } else { p.on_surface_variant };
-        match self.phase {
-            Phase::Checking => {
-                let t = now.duration_since(self.started).as_secs_f32();
-                let a0 = t * 7.0;
-                let mut pb = tiny_skia::PathBuilder::new();
-                let rr = br * 0.48;
-                for i in 0..=24 {
-                    let a = a0 + i as f32 / 24.0 * std::f32::consts::PI * 1.4;
-                    let (x, y) = (bx + rr * a.cos(), by + rr * a.sin());
-                    if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
-                }
-                let mut stroke = tiny_skia::Stroke { width: 2.2 * s, ..Default::default() };
-                stroke.line_cap = tiny_skia::LineCap::Round;
-                if let Some(path) = pb.finish() {
-                    pm.stroke_path(&path, &paint::solid(ink, alpha), &stroke, tiny_skia::Transform::identity(), None);
-                }
-            }
-            Phase::Unlocking => draw_check(pm, bx, by, br * 0.45, ink, alpha, s),
-            Phase::Idle if active => draw_arrow(pm, bx, by, br * 0.45, ink, alpha, s),
-            Phase::Idle => draw_padlock(pm, bx, by, br * 0.5, ink, alpha * 0.85, s),
-        }
-
-        // Symbols (or placeholder).
-        let field_l = px + 22.0 * s;
-        let field_r = bx - br - 12.0 * s;
-        let field_c = (field_l + field_r) / 2.0;
-        let text_px = PASSWORD_TEXT_PX * s;
-        if n == 0 && self.phase == Phase::Idle {
-            let ui = self.fonts.ui.clone();
-            let ph_font = Font { family: &ui, size: text_px, weight: 400, tabular: false, tracking: 0.0 };
-            let label = self.text.shortened(self.field_prompt(), &ph_font, (field_r - field_l).max(0.0));
-            let (_, lh) = self.text.measure(&label, &ph_font);
-            self.text.draw_centered(pm, &label, &ph_font, field_c, by - lh / 2.0, p.on_surface_variant, HINT_ALPHA * alpha);
-        }
-        // Laid out in device pixels from a fixed start edge (the right in
-        // right-to-left languages), so typing never moves earlier symbols.
-        self.draw_field_input(pm, (field_l, field_r, by), text_px, &p, alpha, now);
-
-        // Status line + Caps Lock.
-        let mut y = py + ph + 14.0 * s;
-        let ui = self.fonts.ui.clone();
-        let note_font = Font { family: &ui, size: 14.0 * s, weight: 500, tabular: false, tracking: 0.0 };
-        let edge_room = (2.0 * (cx.min(fw - cx) - 24.0 * s)).max(0.0);
-        let note_room = match custom {
-            Some(layout) if self.look.cfg.design != mandara_config::desktop::LockDesign::Meridian => (layout.card_width - 24.0 * unit).max(pw).min(edge_room),
-            _ => edge_room,
-        };
-        match &self.note {
-            Some(Note::Error(m)) => {
-                let text = self.text.shortened(m.clone(), &note_font, note_room);
-                y += self.text.draw_centered(pm, &text, &note_font, cx, y, p.urgent_coral, alpha).1 + 6.0 * s;
-            }
-            Some(Note::Info(m)) => {
-                let text = self.text.shortened(m.clone(), &note_font, note_room);
-                y += self.text.draw_centered(pm, &text, &note_font, cx, y, p.on_surface_variant, alpha).1 + 6.0 * s;
-            }
-            None if self.phase == Phase::Checking => {
-                y += self.text.draw_centered(pm, t("Checking…"), &note_font, cx, y, p.on_surface_variant, alpha * 0.8).1 + 6.0 * s;
-            }
-            None => {}
-        }
-        if self.keyboard.caps_lock {
-            let caps = t("Caps Lock is on");
-            let (cw, ch) = self.text.measure(caps, &note_font);
-            let chip_w = cw + 34.0 * s;
-            let chip_h = ch + 8.0 * s;
-            let chip = paint::rounded_rect(cx - chip_w / 2.0, y, chip_w, chip_h, chip_h / 2.0);
-            paint::fill(pm, &chip, &paint::solid(p.warning_amber, 0.16 * alpha));
-            paint::fill(pm, &paint::circle(cx - chip_w / 2.0 + 14.0 * s, y + chip_h / 2.0, 3.5 * s), &paint::solid(p.warning_amber, alpha));
-            self.text.draw(pm, caps, &note_font, cx - chip_w / 2.0 + 24.0 * s, y + 4.0 * s, p.warning_amber, alpha);
-        }
+        self.text.draw_centered(pm, &heading, &name_font, lower.custom.map_or(cx, |layout| layout.name_x), name_y, p.on_surface, alpha);
 
         // Footer: demo hint, keyboard layout.
         let foot = Font { family: &self.fonts.ui, size: 12.5 * s, weight: 450, tabular: false, tracking: 0.02 };
@@ -1871,15 +2503,282 @@ impl LockScreen {
             let (lw, _) = self.text.measure(&self.keyboard.layout, &foot);
             self.text.draw(pm, &self.keyboard.layout, &foot, fw - lw - 28.0 * s, fh - 44.0 * s, p.on_surface_variant, 0.65 * alpha);
         }
-        if self.look.cfg.show_battery
-            && let Some((pct, charging)) = look::battery()
-        {
+        if let Some((pct, charging)) = battery {
             let label = if charging { format!("{pct}% ⚡") } else { format!("{pct}%") };
             let ink = if pct <= self.look.cfg.low_battery() && !charging { p.urgent_coral } else { p.on_surface_variant };
             self.text.draw(pm, &label, &foot, 28.0 * s, fh - 44.0 * s, ink, 0.75 * alpha);
         }
-        if self.demo {
-            paint::fade(pm, presence);
+    }
+
+    fn pill_shadow_spread(&self, s: f32) -> f32 {
+        if self.look.cfg.design == mandara_config::desktop::LockDesign::Meridian {
+            return 0.0;
+        }
+        match self.look.cfg.field_style {
+            mandara_config::desktop::LockFieldStyle::Glass if self.look.cfg.design.tokens().is_none() => 18.0 * s,
+            mandara_config::desktop::LockFieldStyle::Solid => 14.0 * s,
+            _ => 0.0,
+        }
+    }
+
+    fn resting_pill_rect(&self, lower: &LowerLayout, (w, h): (u32, u32)) -> DamageRect {
+        let s = lower.s;
+        let unit = lower.unit;
+        let px = lower.cx - lower.pw / 2.0;
+        let py = lower.py;
+        let spread = self.pill_shadow_spread(s);
+        let pad = (4.0 * s.max(unit)).max(4.0);
+        DamageRect::from_f32_bounds(
+            px - spread - pad,
+            py - spread - pad,
+            px + lower.pw + spread + pad,
+            py + lower.ph + spread * 1.25 + pad,
+            w,
+            h,
+        )
+    }
+
+    fn lower_auth_envelope(&self, lower: &LowerLayout, (w, h): (u32, u32)) -> DamageRect {
+        let s = lower.s;
+        let unit = lower.unit;
+        let px = lower.cx - lower.pw / 2.0;
+        let py = lower.py;
+        let spread = self.pill_shadow_spread(s);
+        let aa_pad = (4.0 * s.max(unit)).max(4.0);
+        let shake_pad = MAX_AUTH_SHAKE_PX * s;
+        let by = py + lower.ph / 2.0;
+        let text_px = PASSWORD_TEXT_PX * s;
+        let x0 = px - shake_pad - spread - aa_pad;
+        let x1 = px + lower.pw + shake_pad + spread + aa_pad;
+        let y0 = (py - spread - aa_pad).min(by - text_px * 1.2);
+        let y1 = (py + lower.ph + spread * 1.25 + unit + aa_pad)
+            .max(py + lower.ph + AUTH_LOWER_BELOW_PX * s.max(unit));
+        DamageRect::from_f32_bounds(x0, y0, x1, y1, w, h)
+    }
+
+    fn lower_dynamic_regions(&mut self, lower: &LowerLayout, (w, h): (u32, u32)) -> cache::DynamicRegions {
+        let (cx, s, unit) = (lower.cx, lower.s, lower.unit);
+        let (pw, ph, py) = (lower.pw, lower.ph, lower.py);
+        let px = cx - pw / 2.0 + self.shake.value() * s;
+        let spread = self.pill_shadow_spread(s);
+        let aa_pad = (4.0 * s.max(unit)).max(4.0);
+        let mut x0 = px - spread - aa_pad;
+        let mut x1 = px + pw + spread + aa_pad;
+        let mut y0 = py - spread - aa_pad;
+        let mut y1 = py + ph + spread * 1.25 + unit + aa_pad;
+
+        let bx = px + pw - ph / 2.0;
+        let by = py + ph / 2.0;
+        let br = (ph / 2.0 - 6.0 * s).max(0.0);
+        let badge_r = br + aa_pad;
+        x0 = x0.min(bx - badge_r);
+        x1 = x1.max(bx + badge_r);
+        y0 = y0.min(by - badge_r);
+        y1 = y1.max(by + badge_r);
+
+        let text_px = PASSWORD_TEXT_PX * s;
+        y0 = y0.min(by - text_px * 1.2);
+        y1 = y1.max(by + text_px * 1.2);
+
+        let mut y = py + ph + 14.0 * s;
+        let design = self.look.cfg.design;
+        {
+            let Self { fonts, text, note, phase, keyboard, .. } = self;
+            let note_font = Font { family: &fonts.ui, size: 14.0 * s, weight: 500, tabular: false, tracking: 0.0 };
+            let note_room = lower_note_room(lower, design);
+            let text_pad = 14.0 * s;
+            if let Some((_, raw)) = resolve_lower_status(note, *phase) {
+                let shown = text.shortened_cow(raw, &note_font, note_room);
+                let (tw, th) = text.measure(&shown, &note_font);
+                x0 = x0.min(cx - tw / 2.0 - text_pad);
+                x1 = x1.max(cx + tw / 2.0 + text_pad);
+                y0 = y0.min(y - 8.0 * s);
+                y1 = y1.max(y + th + 10.0 * s);
+                y += th + 6.0 * s;
+            }
+            if keyboard.caps_lock {
+                let caps = t("Caps Lock is on");
+                let (cw, ch) = text.measure(caps, &note_font);
+                let chip_w = cw + 34.0 * s;
+                let chip_h = ch + 8.0 * s;
+                x0 = x0.min(cx - chip_w / 2.0 - 4.0 * s);
+                x1 = x1.max(cx + chip_w / 2.0 + 4.0 * s);
+                y0 = y0.min(y - 4.0 * s);
+                y1 = y1.max(y + chip_h + 6.0 * s);
+            }
+        }
+
+        cache::DynamicRegions {
+            auth: DamageRect::from_f32_bounds(x0, y0, x1, y1, w, h),
+            avatar: DamageRect::EMPTY,
+            avatar_dirty: false,
+        }
+    }
+
+    fn draw_lower_dynamic(
+        &mut self,
+        pm: &mut PixmapMut<'_>,
+        now: Instant,
+        lower: &LowerLayout,
+        alpha: f32,
+        resting_pill: Option<RestingPillCtx<'_>>,
+    ) {
+        let (cx, s, unit) = (lower.cx, lower.s, lower.unit);
+        let (pw, ph, py, radius) = (lower.pw, lower.ph, lower.py, lower.radius);
+        let design = self.look.cfg.design;
+        let tokens = design.tokens();
+        let field_style = self.look.cfg.field_style;
+        // The password field.
+        let px = cx - pw / 2.0 + self.shake.value() * s;
+        let pill = paint::rounded_rect(px, py, pw, ph, radius);
+        let n = self.dots_visible();
+        let active = n > 0 || self.phase != Phase::Idle;
+        let flash = self.flash.value().clamp(0.0, 1.0);
+        let error = matches!(self.note, Some(Note::Error(_)));
+        let bx = px + pw - ph / 2.0;
+        let by = py + ph / 2.0;
+        let br = (ph / 2.0 - 6.0 * s).max(0.0);
+        let spread = self.pill_shadow_spread(s);
+        let cacheable_resting_pill = self.shake.value() == 0.0 && spread > 0.0;
+
+        {
+            let p = &self.palette;
+            let underline_ink = if flash > 0.01 {
+                p.primary.mix(p.urgent_coral, flash)
+            } else if error {
+                p.urgent_coral
+            } else if active {
+                p.primary
+            } else {
+                p.outline
+            };
+
+            let draw_backdrop = |pm: &mut PixmapMut<'_>| {
+                if design == mandara_config::desktop::LockDesign::Meridian {
+                    paint::fill(pm, &paint::rounded_rect(px, py + ph, pw, unit, 0.0), &paint::solid(p.primary, alpha));
+                } else {
+                    match field_style {
+                        mandara_config::desktop::LockFieldStyle::Glass => {
+                            if tokens.is_some() {
+                                paint::fill(pm, &pill, &paint::solid(p.surface_dim, alpha));
+                                paint::stroke(pm, &pill, &paint::solid(p.outline, alpha * 0.5), unit);
+                            } else {
+                                paint::soft_shadow(pm, px, py, pw, ph, radius, 18.0 * s, 0.32 * alpha);
+                                paint::fill(pm, &pill, &paint::solid(p.surface_container_high, 0.58 * alpha));
+                                let sheen = paint::linear((px, py), (px, py + ph), paint::skia(Color::hex("#ffffff"), 0.07 * alpha), paint::skia(Color::hex("#ffffff"), 0.0));
+                                paint::fill(pm, &pill, &sheen);
+                                paint::glass_rim(pm, &pill, px, py, pw, ph, p.specular_rim_light, p.specular_rim_shadow, alpha, 1.0 * s);
+                            }
+                        }
+                        mandara_config::desktop::LockFieldStyle::Solid => {
+                            paint::soft_shadow(pm, px, py, pw, ph, radius, 14.0 * s, 0.24 * alpha);
+                            paint::fill(pm, &pill, &paint::solid(p.surface_container, 0.94 * alpha));
+                            paint::stroke(pm, &pill, &paint::solid(p.outline, 0.55 * alpha), 1.0 * s);
+                        }
+                        mandara_config::desktop::LockFieldStyle::Outlined => {
+                            paint::fill(pm, &pill, &paint::solid(p.surface_container_high, 0.22 * alpha));
+                            paint::stroke(pm, &pill, &paint::solid(if active { p.primary } else { p.outline }, 0.85 * alpha), 1.5 * s);
+                        }
+                        mandara_config::desktop::LockFieldStyle::Underline => {
+                            paint::fill(pm, &paint::rounded_rect(px, py + ph - 2.0 * s, pw, 2.0 * s, s), &paint::solid(underline_ink, alpha));
+                        }
+                    }
+                }
+            };
+
+            if let Some(RestingPillCtx { slot, paint_list }) = resting_pill
+                && cacheable_resting_pill
+            {
+                let pill_rect = self.resting_pill_rect(lower, (pm.width(), pm.height()));
+                let key = cache::RestingPillKey { rect: pill_rect, design, field_style };
+                if let Some(cached) = slot.as_ref().filter(|c| c.key == key) {
+                    for &rect in paint_list.as_slice() {
+                        cached.patch.blit_clipped(pm, rect);
+                    }
+                } else {
+                    draw_backdrop(pm);
+                    if paint_list.contains_rect(pill_rect) {
+                        *slot = cache::Patch::capture(pm, pill_rect)
+                            .map(|patch| cache::RestingPillPatch { key, patch });
+                    }
+                }
+            } else {
+                draw_backdrop(pm);
+            }
+
+            if flash > 0.01 && field_style != mandara_config::desktop::LockFieldStyle::Underline {
+                paint::stroke(pm, &pill, &paint::solid(p.urgent_coral, flash * alpha), 1.6 * s);
+            }
+
+            // Trailing button: lock glyph → arrow → spinner.
+            if active {
+                let grad = paint::linear((bx - br, by - br), (bx + br, by + br), paint::skia(p.accent_gradient_start, alpha), paint::skia(p.accent_gradient_end, alpha));
+                paint::fill(pm, &paint::circle(bx, by, br), &grad);
+            }
+            let ink = if active { p.on_primary } else { p.on_surface_variant };
+            match self.phase {
+                Phase::Checking => {
+                    let t = if self.look.reduced_motion { 0.0 } else { self.spinner_elapsed };
+                    let a0 = t * 7.0;
+                    let mut pb = tiny_skia::PathBuilder::new();
+                    let rr = br * 0.48;
+                    for i in 0..=24 {
+                        let a = a0 + i as f32 / 24.0 * std::f32::consts::PI * 1.4;
+                        let (x, y) = (bx + rr * a.cos(), by + rr * a.sin());
+                        if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
+                    }
+                    let mut stroke = tiny_skia::Stroke { width: 2.2 * s, ..Default::default() };
+                    stroke.line_cap = tiny_skia::LineCap::Round;
+                    if let Some(path) = pb.finish() {
+                        pm.stroke_path(&path, &paint::solid(ink, alpha), &stroke, tiny_skia::Transform::identity(), None);
+                    }
+                }
+                Phase::Unlocking => draw_check(pm, bx, by, br * 0.45, ink, alpha, s),
+                Phase::Idle if active => draw_arrow(pm, bx, by, br * 0.45, ink, alpha, s),
+                Phase::Idle => draw_padlock(pm, bx, by, br * 0.5, ink, alpha * 0.85, s),
+            }
+        }
+
+        // Symbols (or placeholder).
+        let field_l = px + 22.0 * s;
+        let field_r = bx - br - 12.0 * s;
+        let field_c = (field_l + field_r) / 2.0;
+        let text_px = PASSWORD_TEXT_PX * s;
+        if n == 0 && self.phase == Phase::Idle {
+            let Self { fonts, text, palette, active_prompt, look, .. } = self;
+            let ph_font = Font { family: &fonts.ui, size: text_px, weight: 400, tabular: false, tracking: 0.0 };
+            let raw_prompt = resolve_field_prompt(active_prompt.as_ref(), look);
+            let label = text.shortened_cow(raw_prompt, &ph_font, (field_r - field_l).max(0.0));
+            let (_, lh) = text.measure(&label, &ph_font);
+            text.draw_centered(pm, &label, &ph_font, field_c, by - lh / 2.0, palette.on_surface_variant, HINT_ALPHA * alpha);
+        }
+        // Laid out in device pixels from a fixed start edge (the right in
+        // right-to-left languages), so typing never moves earlier symbols.
+        self.draw_field_input(pm, (field_l, field_r, by), text_px, alpha, now);
+
+        // Status line + Caps Lock.
+        let mut y = py + ph + 14.0 * s;
+        let Self { fonts, palette, text, note, phase, keyboard, .. } = self;
+        let note_font = Font { family: &fonts.ui, size: 14.0 * s, weight: 500, tabular: false, tracking: 0.0 };
+        let note_room = lower_note_room(lower, design);
+        if let Some((kind, raw)) = resolve_lower_status(note, *phase) {
+            let shown = text.shortened_cow(raw, &note_font, note_room);
+            let (ink, text_alpha) = match kind {
+                LowerStatusKind::Error => (palette.urgent_coral, alpha),
+                LowerStatusKind::Info => (palette.on_surface_variant, alpha),
+                LowerStatusKind::Checking => (palette.on_surface_variant, alpha * 0.8),
+            };
+            y += text.draw_centered(pm, &shown, &note_font, cx, y, ink, text_alpha).1 + 6.0 * s;
+        }
+        if keyboard.caps_lock {
+            let caps = t("Caps Lock is on");
+            let (cw, ch) = text.measure(caps, &note_font);
+            let chip_w = cw + 34.0 * s;
+            let chip_h = ch + 8.0 * s;
+            let chip = paint::rounded_rect(cx - chip_w / 2.0, y, chip_w, chip_h, chip_h / 2.0);
+            paint::fill(pm, &chip, &paint::solid(palette.warning_amber, 0.16 * alpha));
+            paint::fill(pm, &paint::circle(cx - chip_w / 2.0 + 14.0 * s, y + chip_h / 2.0, 3.5 * s), &paint::solid(palette.warning_amber, alpha));
+            text.draw(pm, caps, &note_font, cx - chip_w / 2.0 + 24.0 * s, y + 4.0 * s, palette.warning_amber, alpha);
         }
     }
 }
@@ -3912,4 +4811,536 @@ mod tests {
 
     /// A title with its performers, longer than any screen is wide.
     const LONG_TRACK: &str = "Symphony No. 9 in D minor, Op. 125 “Choral”: IV. Presto, Allegro ma non troppo, Allegro assai vivace, alla marcia — Alexandria Philharmonic Orchestra and Choir";
+
+    struct SurfacePool {
+        info: SurfaceInfo,
+        width: u32,
+        height: u32,
+        abgr: bool,
+        buffers: Vec<(Pixmap, DamageList)>,
+        next_slot: usize,
+    }
+
+    impl SurfacePool {
+        fn new(info: SurfaceInfo, slots: usize, abgr: bool) -> Self {
+            let width = ((info.width as f32) * info.scale).round().max(1.0) as u32;
+            let height = ((info.height as f32) * info.scale).round().max(1.0) as u32;
+            let full = DamageList::full(width, height);
+            let buffers = (0..slots)
+                .map(|_| (Pixmap::new(width, height).unwrap(), full))
+                .collect();
+            Self { info, width, height, abgr, buffers, next_slot: 0 }
+        }
+
+        fn swap_rb_rect(pm: &mut Pixmap, rect: DamageRect) {
+            let w = pm.width();
+            let h = pm.height();
+            let r = rect.clamp(w, h);
+            if r.is_empty() {
+                return;
+            }
+            let stride = w as usize * 4;
+            let data = pm.data_mut();
+            for y in r.y..(r.y + r.height) {
+                let start = y as usize * stride + r.x as usize * 4;
+                let end = start + r.width as usize * 4;
+                for px in data[start..end].as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
+            }
+        }
+
+        fn draw_and_verify(&mut self, s: &mut LockScreen, now: Instant) -> DamageList {
+            let slot = self.next_slot;
+            self.next_slot = (self.next_slot + 1) % self.buffers.len();
+            let repair = self.buffers[slot].1;
+            let damage = s
+                .draw_region(&self.info, &mut self.buffers[slot].0.as_mut(), now, &repair)
+                .clamp(self.width, self.height);
+            let mut paint_list = damage;
+            paint_list.extend(&repair);
+            if !self.abgr {
+                for &r in paint_list.as_slice() {
+                    Self::swap_rb_rect(&mut self.buffers[slot].0, r);
+                }
+            }
+            self.buffers[slot].1 = DamageList::EMPTY;
+            for (i, (_, pending)) in self.buffers.iter_mut().enumerate() {
+                if i != slot {
+                    pending.extend(&damage);
+                }
+            }
+
+            let mut reference = Pixmap::new(self.width, self.height).unwrap();
+            s.draw_uncached(&self.info, &mut reference.as_mut(), now);
+            if !self.abgr {
+                Self::swap_rb_rect(&mut reference, DamageRect::full(self.width, self.height));
+            }
+            assert_eq!(
+                self.buffers[slot].0.data(),
+                reference.data(),
+                "pixel mismatch for {:?} rtl={} soft_alpha={} abgr={} slots={} slot={slot}",
+                s.look.cfg.design,
+                s.rtl,
+                s.soft_alpha,
+                self.abgr,
+                self.buffers.len(),
+            );
+            damage
+        }
+    }
+
+    fn run_parity_sequence(
+        design: mandara_config::desktop::LockDesign,
+        rtl: bool,
+        soft_alpha: f32,
+        slots: usize,
+        abgr: bool,
+    ) {
+        let mut s = screen(false);
+        let mut look = look::LockLook::default();
+        look.cfg.design = design;
+        look.cfg.show_battery = false;
+        s.set_look(look, None);
+        s.rtl = rtl;
+        s.set_soft_alpha(soft_alpha);
+        s.reveal.snap_to(1.0);
+        still_face(&mut s);
+        let now = settled();
+        s.update(now);
+
+        let info = SurfaceInfo {
+            output: "DP-1".into(),
+            width: 960,
+            height: 600,
+            scale: 1.0,
+            focused: true,
+        };
+        let mut pool = SurfacePool::new(info, slots, abgr);
+
+        let _ = pool.draw_and_verify(&mut s, now);
+
+        type_text(&mut s, "a");
+        s.update(now + Duration::from_millis(8));
+        let _ = pool.draw_and_verify(&mut s, now + Duration::from_millis(8));
+
+        type_text(&mut s, "bc");
+        s.update(now + Duration::from_millis(16));
+        let partial = pool.draw_and_verify(&mut s, now + Duration::from_millis(16));
+        assert!(
+            partial.total_area() < (960u64 * 600) / 2,
+            "{design:?}: expected partial damage while typing, got area {}",
+            partial.total_area()
+        );
+
+        s.keyboard(&KeyboardState { caps_lock: true, layout: "English (US)".into() });
+        let _ = pool.draw_and_verify(&mut s, now + Duration::from_millis(24));
+
+        s.reject(Note::Error("Wrong password".into()));
+        s.update(now + Duration::from_millis(40));
+        let _ = pool.draw_and_verify(&mut s, now + Duration::from_millis(40));
+
+        s.phase = Phase::Checking;
+        s.checking_len = 3;
+        s.spinner_elapsed = 0.25;
+        s.shake.snap_to(0.0);
+        s.flash.snap_to(0.0);
+        let _ = pool.draw_and_verify(&mut s, now + Duration::from_millis(56));
+
+        s.phase = Phase::Idle;
+        s.note = None;
+        s.clear_password();
+        s.keyboard(&KeyboardState { caps_lock: false, layout: "English (US)".into() });
+        s.morph.snap_to(0.0);
+        s.spin.snap_to(0.0);
+        let settled_at = now + Duration::from_secs(2);
+        s.update(settled_at);
+        let _ = pool.draw_and_verify(&mut s, settled_at);
+    }
+
+    #[test]
+    fn partial_damage_matches_uncached_byte_for_byte_across_all_designs() {
+        for design in mandara_config::desktop::LockDesign::ALL {
+            run_parity_sequence(design, false, 0.0, 2, true);
+            run_parity_sequence(design, true, 0.35, 3, false);
+        }
+    }
+
+    #[test]
+    fn patches_are_zero_bytes_at_rest_and_stay_under_budget_at_1080p_and_4k() {
+        for (label, width, height, scale, max_bytes) in [
+            ("1080p", 1920u32, 1080u32, 1.0f32, 1024 * 1024usize),
+            ("4K", 1920u32, 1080u32, 2.0f32, 3 * 1024 * 1024usize),
+        ] {
+            for design in [
+                mandara_config::desktop::LockDesign::Mandara,
+                mandara_config::desktop::LockDesign::MaterialYou,
+            ] {
+                let mut s = screen(false);
+                let mut look = look::LockLook::default();
+                look.cfg.design = design;
+                look.cfg.show_battery = false;
+                s.set_look(look, None);
+                s.reveal.snap_to(1.0);
+                still_face(&mut s);
+                let now = settled();
+                s.update(now);
+
+                let info = SurfaceInfo { output: "DP-1".into(), width, height, scale, focused: true };
+                let (pw, ph) = ((width as f32 * scale) as u32, (height as f32 * scale) as u32);
+                let mut pm = Pixmap::new(pw, ph).unwrap();
+                let full = DamageList::full(pw, ph);
+
+                let _ = s.draw_region(&info, &mut pm.as_mut(), now, &full);
+                let idle_bytes = s
+                    .output_scenes
+                    .first()
+                    .and_then(|e| e.scene.patches.as_ref())
+                    .map_or(0, cache::StaticPatches::approx_bytes);
+                assert_eq!(idle_bytes, 0, "{label} {design:?}: idle must hold 0 B");
+
+                type_text(&mut s, "a");
+                s.update(now + Duration::from_millis(8));
+                let _ = s.draw_region(&info, &mut pm.as_mut(), now + Duration::from_millis(8), &full);
+                let active_bytes = s
+                    .output_scenes
+                    .first()
+                    .and_then(|e| e.scene.patches.as_ref())
+                    .map_or(0, cache::StaticPatches::approx_bytes);
+                assert!(active_bytes > 0, "{label} {design:?}: active typing should capture patches");
+                assert!(
+                    active_bytes < max_bytes,
+                    "{label} {design:?}: active patches {active_bytes} B exceeded ceiling {max_bytes} B"
+                );
+
+                s.clear_password();
+                s.morph.snap_to(0.0);
+                s.spin.snap_to(0.0);
+                let rest = now + Duration::from_secs(2);
+                s.update(rest);
+                let _ = s.draw_region(&info, &mut pm.as_mut(), rest, &DamageList::EMPTY);
+                let after_clear_bytes = s
+                    .output_scenes
+                    .first()
+                    .and_then(|e| e.scene.patches.as_ref())
+                    .map_or(0, cache::StaticPatches::approx_bytes);
+                assert_eq!(after_clear_bytes, 0, "{label} {design:?}: clearing password must drop patches to 0 B");
+            }
+        }
+    }
+
+    #[test]
+    fn material_you_multiline_error_clears_without_ghost_pixels() {
+        for rtl in [false, true] {
+            let mut s = screen(false);
+            let mut look = look::LockLook::default();
+            look.cfg.design = mandara_config::desktop::LockDesign::MaterialYou;
+            look.cfg.show_battery = false;
+            s.set_look(look, None);
+            s.rtl = rtl;
+            s.reveal.snap_to(1.0);
+            still_face(&mut s);
+            let now = settled();
+            s.update(now);
+
+            let info = SurfaceInfo { output: "DP-1".into(), width: 960, height: 600, scale: 1.0, focused: true };
+            let mut pool = SurfacePool::new(info, 2, false);
+            let _ = pool.draw_and_verify(&mut s, now);
+
+            type_text(&mut s, "x");
+            s.update(now + Duration::from_millis(8));
+            let _ = pool.draw_and_verify(&mut s, now + Duration::from_millis(8));
+
+            s.note = Some(Note::Error("Line 1: PAM error\nLine 2: details\nLine 3: retry later".into()));
+            let _ = pool.draw_and_verify(&mut s, now + Duration::from_millis(16));
+
+            s.note = None;
+            let _ = pool.draw_and_verify(&mut s, now + Duration::from_millis(24));
+            let _ = pool.draw_and_verify(&mut s, now + Duration::from_millis(32));
+        }
+    }
+
+    #[test]
+    fn unfocused_output_skips_auth_frames_handles_focus_switch_and_isolates_widgets() {
+        let mut s = screen(false);
+        s.look.cfg.show_battery = false;
+        s.reveal.snap_to(1.0);
+        still_face(&mut s);
+        let now = settled();
+        s.update(now);
+
+        let dp1_focused = SurfaceInfo { output: "DP-1".into(), width: 960, height: 540, scale: 1.0, focused: true };
+        let hdmi_unfocused = SurfaceInfo { output: "HDMI-A-1".into(), width: 640, height: 360, scale: 1.0, focused: false };
+
+        let mut pm1 = Pixmap::new(960, 540).unwrap();
+        let mut pm2 = Pixmap::new(640, 360).unwrap();
+        let _ = s.draw_region(&dp1_focused, &mut pm1.as_mut(), now, &DamageList::full(960, 540));
+        let _ = s.draw_region(&hdmi_unfocused, &mut pm2.as_mut(), now, &DamageList::full(640, 360));
+        s.drawn();
+
+        type_text(&mut s, "abc");
+        s.update(now + Duration::from_millis(8));
+        assert!(s.surface_needs_redraw(&dp1_focused));
+        assert!(!s.surface_needs_redraw(&hdmi_unfocused));
+        let _ = s.draw_region(&dp1_focused, &mut pm1.as_mut(), now + Duration::from_millis(8), &DamageList::full(960, 540));
+        assert!(s.output_scenes.iter().find(|e| e.output == "DP-1").unwrap().scene.patches.is_some());
+        assert!(s.output_scenes.iter().find(|e| e.output == "HDMI-A-1").unwrap().scene.patches.is_none());
+
+        s.reject(Note::Error("Wrong password".into()));
+        s.update(now + Duration::from_millis(16));
+        assert!(!s.surface_needs_redraw(&hdmi_unfocused));
+
+        let dp1_unfocused = SurfaceInfo { focused: false, ..dp1_focused.clone() };
+        let hdmi_focused = SurfaceInfo { focused: true, ..hdmi_unfocused.clone() };
+        assert!(s.surface_needs_redraw(&dp1_unfocused));
+        assert!(s.surface_needs_redraw(&hdmi_focused));
+        let _ = s.draw_region(&hdmi_focused, &mut pm2.as_mut(), now + Duration::from_millis(24), &DamageList::full(640, 360));
+        assert!(s.output_scenes.iter().find(|e| e.output == "DP-1").unwrap().scene.patches.is_none());
+        assert!(s.output_scenes.iter().find(|e| e.output == "HDMI-A-1").unwrap().scene.patches.is_some());
+
+        let _ = s.draw_region(&dp1_unfocused, &mut pm1.as_mut(), now + Duration::from_millis(24), &DamageList::full(960, 540));
+        s.drawn();
+        assert!(!s.surface_needs_redraw(&dp1_unfocused));
+
+        s.look.time_pattern = "12:01".into();
+        s.ensure_clock_text();
+        assert!(s.surface_needs_redraw(&dp1_unfocused));
+
+        let mut cfg_widgets = mandara_config::preauth::Widgets::default();
+        cfg_widgets.items.push(mandara_config::desktop_widgets::DesktopWidget::default());
+        s.widgets.update(&cfg_widgets, (1920, 1080), &s.look.widget_fonts, &s.palette, true, false);
+        assert_eq!(s.widgets.revision_for((640, 360)), 0);
+        s.widgets.clear();
+    }
+
+    #[test]
+    fn overflow_outside_auth_patch_falls_back_cleanly_with_byte_exact_parity() {
+        let mut s = screen(false);
+        s.look.cfg.show_battery = false;
+        s.reveal.snap_to(1.0);
+        still_face(&mut s);
+        let now = settled();
+        s.update(now);
+
+        let info = SurfaceInfo { output: "DP-1".into(), width: 960, height: 600, scale: 1.0, focused: true };
+        let mut pool = SurfacePool::new(info, 2, false);
+        let _ = pool.draw_and_verify(&mut s, now);
+
+        type_text(&mut s, "a");
+        s.update(now + Duration::from_millis(8));
+        let _ = pool.draw_and_verify(&mut s, now + Duration::from_millis(8));
+
+        s.shake.snap_to(-260.0);
+        s.note = Some(Note::Error(
+            "An unusually wide status line that extends well beyond the resting password pill envelope".into(),
+        ));
+        let _ = pool.draw_and_verify(&mut s, now + Duration::from_millis(16));
+
+        s.shake.snap_to(0.0);
+        s.note = None;
+        let _ = pool.draw_and_verify(&mut s, now + Duration::from_millis(24));
+    }
+
+    #[test]
+    fn reduced_motion_freezes_checking_spinner_and_skips_shake_impulse() {
+        let release = Arc::new(AtomicBool::new(false));
+        let mut s = screen_that_hangs_once(false, &release);
+        s.look.reduced_motion = true;
+        s.reveal.snap_to(1.0);
+        still_face(&mut s);
+
+        let t0 = Instant::now();
+        s.reject(Note::Error("Wrong password".into()));
+        assert_eq!(s.shake.value(), 0.0);
+        s.update(t0);
+        s.update(t0 + Duration::from_millis(16));
+        assert_eq!(s.shake.value(), 0.0);
+
+        type_text(&mut s, "guess");
+        press(&mut s, keys::RETURN);
+        assert_eq!(s.phase, Phase::Checking);
+        s.flash.snap_to(0.0);
+        s.morph.snap_to_target();
+        s.spin.snap_to_target();
+        s.update(t0 + Duration::from_millis(32));
+        s.update(t0 + Duration::from_millis(100));
+        assert_eq!(s.spinner_elapsed, 0.0);
+        assert!(!s.animating);
+        assert!(s.next_wakeup(t0 + Duration::from_millis(100)) <= LOAD_POLL);
+
+        release.store(true, Ordering::Release);
+        s.abandon_attempt(None);
+
+        let mut fast = screen(false);
+        fast.reveal.snap_to(1.0);
+        fast.phase = Phase::Checking;
+        let _scope = mandara_core::spring::MotionScope::new(2.0);
+        let t1 = Instant::now();
+        fast.update(t1);
+        let before = fast.spinner_elapsed;
+        fast.update(t1 + Duration::from_millis(16));
+        let delta_2x = fast.spinner_elapsed - before;
+        let expected = 0.016 * mandara_core::spring::time_scale() * 2.0;
+        assert!(
+            (delta_2x - expected).abs() < 0.004,
+            "expected ~{expected:.4}s delta at 2x speed, got {delta_2x}"
+        );
+    }
+
+    #[test]
+    fn unfocused_monitor_spawns_deferred_widget_update_after_inflight_render_finishes() {
+        let mut s = screen(false);
+        s.look.cfg.show_battery = false;
+        s.look.cfg.widgets.items.push(mandara_config::desktop_widgets::DesktopWidget::default());
+        s.reveal.snap_to(1.0);
+        still_face(&mut s);
+        let now = settled();
+        s.update(now);
+
+        let hdmi_unfocused = SurfaceInfo {
+            output: "HDMI-A-1".into(),
+            width: 640,
+            height: 360,
+            scale: 1.0,
+            focused: false,
+        };
+        let mut pm = Pixmap::new(640, 360).unwrap();
+
+        let old_tx = s.widgets.hold_inflight_render(
+            &s.look.cfg.widgets,
+            (640, 360),
+            &s.look.widget_fonts,
+            &s.palette,
+            s.clock_24h,
+        );
+        let _ = s.draw_region(&hdmi_unfocused, &mut pm.as_mut(), now, &DamageList::full(640, 360));
+        s.drawn();
+        assert!(!s.surface_needs_redraw(&hdmi_unfocused));
+
+        s.clock_24h = !s.clock_24h;
+        s.widgets_input_rev = s.widgets_input_rev.wrapping_add(1);
+        assert!(s.surface_needs_redraw(&hdmi_unfocused));
+        let _ = s.draw_region(
+            &hdmi_unfocused,
+            &mut pm.as_mut(),
+            now + Duration::from_millis(8),
+            &DamageList::full(640, 360),
+        );
+        s.drawn();
+        assert!(!s.surface_needs_redraw(&hdmi_unfocused));
+
+        old_tx.send(Pixmap::new(1, 1)).unwrap();
+        s.update(now + Duration::from_millis(16));
+        assert_eq!(s.widgets.revision_for((640, 360)), 0);
+        assert!(s.widgets.needs_spawn_for((640, 360)));
+        assert!(s.surface_needs_redraw(&hdmi_unfocused));
+
+        let _ = s.draw_region(
+            &hdmi_unfocused,
+            &mut pm.as_mut(),
+            now + Duration::from_millis(24),
+            &DamageList::full(640, 360),
+        );
+        s.drawn();
+        assert!(!s.widgets.needs_spawn_for((640, 360)));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut tick = now + Duration::from_millis(32);
+        while s.widgets.revision_for((640, 360)) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            tick += Duration::from_millis(8);
+            s.update(tick);
+        }
+        assert!(s.widgets.revision_for((640, 360)) >= 1);
+        assert!(s.surface_needs_redraw(&hdmi_unfocused));
+
+        let _ = s.draw_region(&hdmi_unfocused, &mut pm.as_mut(), tick, &DamageList::full(640, 360));
+        s.drawn();
+        assert!(!s.widgets.pending());
+        assert!(!s.surface_needs_redraw(&hdmi_unfocused));
+        assert!(s.next_wakeup(Instant::now()) > ANIMATION_TICK);
+    }
+
+    #[test]
+    fn clearing_all_lock_widgets_clears_canvas_and_drops_active_state() {
+        let mut s = screen(false);
+        s.look.cfg.show_battery = false;
+        s.look.cfg.widgets.items.push(mandara_config::desktop_widgets::DesktopWidget::default());
+        s.reveal.snap_to(1.0);
+        still_face(&mut s);
+        let now = settled();
+        s.update(now);
+
+        let info = SurfaceInfo {
+            output: "HDMI-A-1".into(),
+            width: 640,
+            height: 360,
+            scale: 1.0,
+            focused: false,
+        };
+        let mut pm = Pixmap::new(640, 360).unwrap();
+        let _old_tx = s.widgets.hold_inflight_render(
+            &s.look.cfg.widgets,
+            (640, 360),
+            &s.look.widget_fonts,
+            &s.palette,
+            s.clock_24h,
+        );
+        let _ = s.draw_region(&info, &mut pm.as_mut(), now, &DamageList::full(640, 360));
+        s.drawn();
+        assert_eq!(s.widgets.revision_for((640, 360)), 0);
+        assert!(s.widgets.is_active());
+
+        let mut cleared_look = s.look.clone();
+        cleared_look.cfg.widgets.items.clear();
+        s.set_look(cleared_look, None);
+        assert!(s.surface_needs_redraw(&info));
+
+        let _ = s.draw_region(&info, &mut pm.as_mut(), now + Duration::from_millis(8), &DamageList::full(640, 360));
+        s.drawn();
+        assert!(!s.widgets.is_active());
+        assert!(!s.widgets.pending());
+        assert!(!s.surface_needs_redraw(&info));
+    }
+
+    #[test]
+    fn blanked_unfocused_output_redraws_on_scale_or_size_change_without_accumulating_entries() {
+        let mut s = screen(false);
+        s.look.cfg.show_battery = false;
+        s.look.cfg.blank_other_outputs = true;
+        s.reveal.snap_to(1.0);
+        still_face(&mut s);
+        let now = settled();
+        s.update(now);
+
+        let mut info = SurfaceInfo {
+            output: "HDMI-A-1".into(),
+            width: 640,
+            height: 360,
+            scale: 1.0,
+            focused: false,
+        };
+        let mut pm1 = Pixmap::new(640, 360).unwrap();
+        let _ = s.draw_region(&info, &mut pm1.as_mut(), now, &DamageList::full(640, 360));
+        s.drawn();
+        assert!(!s.surface_needs_redraw(&info));
+        assert_eq!(s.output_scenes.len(), 1);
+
+        info.scale = 1.5;
+        assert!(s.surface_needs_redraw(&info));
+        let mut pm2 = Pixmap::new(960, 540).unwrap();
+        let _ = s.draw_region(&info, &mut pm2.as_mut(), now + Duration::from_millis(8), &DamageList::full(960, 540));
+        s.drawn();
+        assert!(!s.surface_needs_redraw(&info));
+        assert_eq!(s.output_scenes.len(), 1);
+
+        info.width = 800;
+        info.height = 450;
+        assert!(s.surface_needs_redraw(&info));
+        let mut pm3 = Pixmap::new(1200, 675).unwrap();
+        let _ = s.draw_region(&info, &mut pm3.as_mut(), now + Duration::from_millis(16), &DamageList::full(1200, 675));
+        s.drawn();
+        assert!(!s.surface_needs_redraw(&info));
+        assert_eq!(s.output_scenes.len(), 1);
+    }
 }

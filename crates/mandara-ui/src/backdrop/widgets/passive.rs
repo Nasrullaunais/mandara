@@ -53,6 +53,12 @@ struct PaintSpec {
     forecast: Option<Forecast>,
 }
 
+fn take_revision(next_revision: &mut u64) -> u64 {
+    let revision = (*next_revision).max(1);
+    *next_revision = revision.wrapping_add(1).max(1);
+    revision
+}
+
 #[derive(Default)]
 struct Cache {
     wanted: Option<PaintSpec>,
@@ -61,6 +67,7 @@ struct Cache {
     pixels: Option<Pixmap>,
     image: Option<Arc<gpui::RenderImage>>,
     used: u64,
+    revision: u64,
 }
 
 /// Counts actual workers, including requests retired during an edit.
@@ -70,7 +77,6 @@ impl Drop for Job {
 }
 
 /// No input handlers, user data loaders or periodic work when empty.
-#[derive(Default)]
 pub struct Canvas {
     images: bool,
     cfg: Option<Widgets>,
@@ -78,9 +84,29 @@ pub struct Canvas {
     painter: Arc<Mutex<Option<TextPainter>>>,
     weather: Option<(WeatherQuery, WeatherService)>,
     forecast: Option<Forecast>,
+    forecast_rev: u64,
+    next_revision: u64,
     visits: u64,
     trash: Vec<Arc<gpui::RenderImage>>,
     jobs: Arc<AtomicUsize>,
+}
+
+impl Default for Canvas {
+    fn default() -> Self {
+        Self {
+            images: false,
+            cfg: None,
+            caches: HashMap::new(),
+            painter: Arc::default(),
+            weather: None,
+            forecast: None,
+            forecast_rev: 0,
+            next_revision: 1,
+            visits: 0,
+            trash: Vec::new(),
+            jobs: Arc::default(),
+        }
+    }
 }
 
 impl Canvas {
@@ -92,17 +118,77 @@ impl Canvas {
 
     /// Drop this surface’s caches and weather subscription when no longer used.
     pub fn clear(&mut self) {
-        if self.cfg.is_none() { return; }
+        if !self.is_active() { return; }
         self.cfg = None;
         self.clear_caches();
         self.weather = None;
-        self.forecast = None;
+        self.set_forecast(None);
         self.painter = Arc::default();
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.cfg.is_some() || !self.caches.is_empty() || self.weather.is_some()
     }
 
     /// Keep polling until requested pixels have been collected or replaced.
     pub fn pending(&self) -> bool {
         self.caches.values().any(|c| c.pending.is_some() || c.wanted != c.completed)
+    }
+
+    pub fn needs_spawn_for(&self, size: (u32, u32)) -> bool {
+        self.jobs.load(Ordering::Relaxed) < MAX_PENDING
+            && self
+                .caches
+                .get(&frame(size))
+                .is_some_and(|c| c.pending.is_none() && c.wanted != c.completed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_inflight_render(
+        &mut self,
+        cfg: &Widgets,
+        size: (u32, u32),
+        fonts: &FontNames,
+        palette: &MandaraPalette,
+        h24: bool,
+    ) -> mpsc::Sender<Option<Pixmap>> {
+        self.cfg = Some(cfg.clone());
+        let spec = PaintSpec {
+            cfg: cfg.clone(),
+            fonts: fonts.clone(),
+            palette: palette.clone(),
+            minute: stamp(cfg),
+            h24,
+            lang: mandara_i18n::language(),
+            forecast: self.forecast.clone(),
+        };
+        let (tx, rx) = mpsc::channel();
+        self.caches.insert(
+            frame(size),
+            Cache {
+                wanted: Some(spec.clone()),
+                pending: Some((spec, rx)),
+                ..Default::default()
+            },
+        );
+        tx
+    }
+
+    pub fn revision_for(&self, size: (u32, u32)) -> u64 {
+        self.caches.get(&frame(size)).map_or(0, |cache| cache.revision)
+    }
+
+    pub fn forecast_rev(&self) -> u64 {
+        self.forecast_rev
+    }
+
+    fn set_forecast(&mut self, forecast: Option<Forecast>) -> bool {
+        if self.forecast == forecast {
+            return false;
+        }
+        self.forecast = forecast;
+        self.forecast_rev = self.forecast_rev.wrapping_add(1);
+        true
     }
 
     fn clear_caches(&mut self) {
@@ -116,15 +202,18 @@ impl Canvas {
     /// Collect completed work; the caller decides when to redraw.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        let mut latest_forecast = None;
         if let Some((_, weather)) = &self.weather {
+            let place = self.cfg.as_ref().and_then(|c| c.weather.as_ref()).map_or("", |w| w.place.as_str());
             while let Ok(state) = weather.updates.try_recv() {
-                let forecast = state.weather.as_ref().map(|w| Forecast::from_weather(w, self.cfg.as_ref().and_then(|c| c.weather.as_ref()).map_or("", |w| w.place.as_str())));
-                if self.forecast != forecast { self.forecast = forecast; changed = true; }
+                latest_forecast = Some(state.weather.as_ref().map(|w| Forecast::from_weather(w, place)));
             }
+        }
+        if let Some(forecast) = latest_forecast {
+            changed |= self.set_forecast(forecast);
         }
         for cache in self.caches.values_mut() {
             changed |= cache.wanted.as_ref().is_some_and(|spec| spec.minute != stamp(&spec.cfg));
-            changed |= cache.pending.is_none() && cache.wanted != cache.completed && self.jobs.load(Ordering::Relaxed) < MAX_PENDING;
             let result = cache.pending.as_ref().and_then(|(_, rx)| match rx.try_recv() {
                 Ok(pixels) => Some(pixels),
                 Err(mpsc::TryRecvError::Disconnected) => Some(None),
@@ -136,9 +225,11 @@ impl Canvas {
                     cache.pixels = pixels;
                     if let Some(image) = cache.image.take() { self.trash.push(image); }
                     cache.completed = Some(spec);
+                    cache.revision = take_revision(&mut self.next_revision);
                     changed = true;
                 }
             }
+            changed |= cache.pending.is_none() && cache.wanted != cache.completed && self.jobs.load(Ordering::Relaxed) < MAX_PENDING;
         }
         changed
     }
@@ -146,19 +237,19 @@ impl Canvas {
     /// Queue bounded background paints only when this surface’s inputs change.
     pub fn update(&mut self, cfg: &Widgets, size: (u32, u32), fonts: &FontNames, palette: &MandaraPalette, h24: bool, allow_network: bool) {
         if !cfg.items.iter().any(|w| w.enabled && mandara_config::preauth::supported(&w.kind)) {
-            if self.cfg.is_some() { self.clear(); }
+            if self.is_active() { self.clear(); }
             return;
         }
         if self.cfg.as_ref() != Some(cfg) {
             self.clear_caches();
-            self.forecast = None;
+            self.set_forecast(None);
             self.weather = None;
             self.cfg = Some(cfg.clone());
         }
         let query = weather_query(cfg, allow_network);
         if self.weather.as_ref().map(|(q, _)| *q) != query {
             self.weather = query.map(|q| (q, mandara_services::weather::spawn_weather_service(q)));
-            self.forecast = None;
+            self.set_forecast(None);
         }
         self.poll();
         let size = frame(size);
@@ -187,11 +278,11 @@ impl Canvas {
         self.jobs.fetch_add(1, Ordering::Relaxed);
         let permit = Job(self.jobs.clone());
         match std::thread::Builder::new().name("auth-widgets".into()).spawn(move || {
-            let _permit = permit;
             let pixels = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut text = painter.lock().unwrap_or_else(|e| e.into_inner());
                 paint(&input, size, text.get_or_insert_with(TextPainter::new))
             })).ok().flatten();
+            drop(permit);
             let _ = tx.send(pixels);
         }) {
             Ok(_) => cache.pending = Some((spec, rx)),
@@ -414,6 +505,190 @@ mod tests {
             let [r, g, b, _] = palette.surface_container.to_rgba8();
             assert_eq!(sample, [r, g, b]);
         }
+    }
+
+    #[test]
+    fn per_size_revisions_are_isolated_across_monitors() {
+        let cfg = Widgets { items: vec![Default::default()], ..Default::default() };
+        let spec = PaintSpec {
+            cfg: cfg.clone(),
+            fonts: Default::default(),
+            palette: mandara_theme::engine::default_palette(true),
+            minute: stamp(&cfg),
+            h24: true,
+            lang: mandara_i18n::Lang::En,
+            forecast: None,
+        };
+        let size_a = (1920, 1080);
+        let size_b = (2560, 1440);
+        let (tx_a, rx_a) = mpsc::channel();
+        let (tx_b, rx_b) = mpsc::channel();
+        let mut canvas = Canvas::default();
+        canvas.caches.insert(
+            size_a,
+            Cache { wanted: Some(spec.clone()), pending: Some((spec.clone(), rx_a)), ..Default::default() },
+        );
+        canvas.caches.insert(
+            size_b,
+            Cache { wanted: Some(spec.clone()), pending: Some((spec, rx_b)), ..Default::default() },
+        );
+
+        assert!(canvas.pending());
+        assert_eq!(canvas.revision_for(size_a), 0);
+        assert_eq!(canvas.revision_for(size_b), 0);
+
+        tx_a.send(Pixmap::new(1, 1)).unwrap();
+        assert!(canvas.poll());
+        let rev_a = canvas.revision_for(size_a);
+        assert!(rev_a >= 1);
+        assert_eq!(canvas.revision_for(size_b), 0);
+        assert!(canvas.pending());
+
+        tx_b.send(Pixmap::new(1, 1)).unwrap();
+        assert!(canvas.poll());
+        assert_eq!(canvas.revision_for(size_a), rev_a);
+        let rev_b = canvas.revision_for(size_b);
+        assert!(rev_b >= 1);
+        assert_ne!(rev_b, rev_a);
+        assert!(!canvas.pending());
+    }
+
+    #[test]
+    fn clear_resets_size_revision_to_zero_and_keeps_monotonic_counter() {
+        let cfg = Widgets { items: vec![Default::default()], ..Default::default() };
+        let spec = PaintSpec {
+            cfg: cfg.clone(),
+            fonts: Default::default(),
+            palette: mandara_theme::engine::default_palette(true),
+            minute: stamp(&cfg),
+            h24: true,
+            lang: mandara_i18n::Lang::En,
+            forecast: None,
+        };
+        let size = (1920, 1080);
+        let mut canvas = Canvas { cfg: Some(cfg), ..Canvas::default() };
+
+        let (tx1, rx1) = mpsc::channel();
+        canvas.caches.insert(
+            size,
+            Cache { wanted: Some(spec.clone()), pending: Some((spec.clone(), rx1)), ..Default::default() },
+        );
+        tx1.send(Pixmap::new(1, 1)).unwrap();
+        assert!(canvas.poll());
+        let first_rev = canvas.revision_for(size);
+        assert!(first_rev >= 1);
+
+        canvas.clear();
+        assert_eq!(canvas.revision_for(size), 0);
+
+        let (tx2, rx2) = mpsc::channel();
+        canvas.caches.insert(
+            size,
+            Cache { wanted: Some(spec.clone()), pending: Some((spec, rx2)), ..Default::default() },
+        );
+        tx2.send(Pixmap::new(1, 1)).unwrap();
+        assert!(canvas.poll());
+        let second_rev = canvas.revision_for(size);
+        assert!(second_rev >= 1);
+        assert!(second_rev > first_rev);
+    }
+
+    #[test]
+    fn forecast_rev_bumps_only_when_weather_forecast_changes() {
+        use mandara_services::actor::ServiceHandle;
+        use mandara_services::weather::{Condition, Weather, WeatherState};
+
+        let (updates_tx, updates_rx) = async_channel::unbounded();
+        let (commands_tx, _commands_rx) = async_channel::unbounded();
+        let service = ServiceHandle::new(updates_rx, commands_tx);
+        let query = WeatherQuery { latitude: 31.2, longitude: 29.9, refresh_minutes: WEATHER_REFRESH_MINUTES };
+
+        let mut canvas = Canvas { weather: Some((query, service)), ..Canvas::default() };
+        assert_eq!(canvas.forecast_rev(), 0);
+
+        let clear_weather = Weather {
+            temp: 20.0,
+            feels_like: 19.0,
+            humidity: 50,
+            wind: 10.0,
+            condition: Condition::Clear,
+            is_day: true,
+            sunrise: "06:00".into(),
+            sunset: "18:00".into(),
+            hours: Vec::new(),
+            days: Vec::new(),
+            fetched_at: 1,
+            timezone: "UTC".into(),
+        };
+
+        updates_tx
+            .try_send(WeatherState { weather: Some(clear_weather.clone()), error: None, loading: false })
+            .unwrap();
+        assert!(canvas.poll());
+        assert_eq!(canvas.forecast_rev(), 1);
+
+        updates_tx
+            .try_send(WeatherState { weather: Some(clear_weather.clone()), error: None, loading: false })
+            .unwrap();
+        assert!(!canvas.poll());
+        assert_eq!(canvas.forecast_rev(), 1);
+
+        let mut rainy_weather = clear_weather;
+        rainy_weather.temp = 25.0;
+        rainy_weather.condition = Condition::Rain;
+        updates_tx
+            .try_send(WeatherState { weather: Some(rainy_weather), error: None, loading: false })
+            .unwrap();
+        assert!(canvas.poll());
+        assert_eq!(canvas.forecast_rev(), 2);
+
+        updates_tx
+            .try_send(WeatherState { weather: None, error: None, loading: false })
+            .unwrap();
+        assert!(canvas.poll());
+        assert_eq!(canvas.forecast_rev(), 3);
+    }
+
+    #[test]
+    fn needs_spawn_for_and_is_active_track_deferred_and_replaced_renders() {
+        let cfg = Widgets { items: vec![Default::default()], ..Default::default() };
+        let old = PaintSpec {
+            cfg: cfg.clone(),
+            fonts: Default::default(),
+            palette: mandara_theme::engine::default_palette(true),
+            minute: stamp(&cfg),
+            h24: true,
+            lang: mandara_i18n::Lang::En,
+            forecast: None,
+        };
+        let mut newer = old.clone();
+        newer.cfg.items[0].place.x = 0.25;
+        let size = (1280, 720);
+        let (tx, rx) = mpsc::channel();
+        let mut canvas = Canvas { cfg: Some(cfg), ..Canvas::default() };
+        assert!(canvas.is_active());
+        canvas.caches.insert(
+            size,
+            Cache {
+                wanted: Some(newer),
+                pending: Some((old, rx)),
+                ..Default::default()
+            },
+        );
+        assert!(!canvas.needs_spawn_for(size));
+
+        canvas.jobs.store(MAX_PENDING, Ordering::Relaxed);
+        tx.send(Pixmap::new(1, 1)).unwrap();
+        assert!(!canvas.poll());
+        assert!(!canvas.needs_spawn_for(size));
+
+        canvas.jobs.store(MAX_PENDING - 1, Ordering::Relaxed);
+        assert!(canvas.needs_spawn_for(size));
+        assert!(canvas.poll());
+
+        canvas.clear();
+        assert!(!canvas.is_active());
+        assert!(!canvas.needs_spawn_for(size));
     }
 
 }

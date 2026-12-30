@@ -729,16 +729,23 @@ impl TextPainter {
         if self.measure(&text, font).0 <= room {
             return text;
         }
-        let key = (Self::shape_id(&text, font.family, Style::of(font)), room.to_bits());
+        self.shortened_cow(&text, font, room).into_owned()
+    }
+
+    pub fn shortened_cow<'a>(&mut self, text: &'a str, font: &Font<'_>, room: f32) -> std::borrow::Cow<'a, str> {
+        if self.measure(text, font).0 <= room {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        let key = (Self::shape_id(text, font.family, Style::of(font)), room.to_bits());
         if let Some((_, short)) = self.short.as_ref().filter(|(k, _)| *k == key) {
-            return short.clone();
+            return std::borrow::Cow::Owned(short.clone());
         }
         let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
         let cut = |end: usize| format!("{}…", text[..end].trim_end());
         let fits = ends.partition_point(|end| self.measure(&cut(*end), font).0 <= room);
         let short = cut(fits.checked_sub(1).map_or(0, |i| ends[i]));
         self.short = Some((key, short.clone()));
-        short
+        std::borrow::Cow::Owned(short)
     }
 
     /// Draws `text` with its top-left at `(x, y)`.
