@@ -40,6 +40,7 @@ mod design;
 pub mod paint;
 pub mod pam;
 pub mod pam_inspect;
+mod scan;
 mod wake;
 #[cfg(target_os = "linux")]
 mod adopt;
@@ -91,11 +92,16 @@ use tiny_skia::{Pixmap, PixmapMut};
 use xkbcommon_keysyms as keys;
 use zeroize::{Zeroize as _, Zeroizing};
 
+pub use self::pam::DemoScanMode;
+pub use self::scan::ScanModality;
+
 use self::paint::{Font, TextPainter};
-use self::pam::{AuthEvent, AuthPoll, AuthResult, AuthWorker, Authenticator, DemoAuthenticator, PamAuthenticator, PamPrompt};
+use self::pam::{AuthEvent, AuthPoll, AuthResult, AuthWorker, Authenticator, DemoAuthenticator, DemoCancel, PamAuthenticator, PamPrompt};
 
 /// Fake PAM round-trip of the lock-screen preview.
 const DEMO_AUTH_DELAY: Duration = Duration::from_millis(450);
+const DEMO_SCAN_DELAY: Duration = Duration::from_millis(1100);
+const BIOMETRIC_MISS_MIN_ELAPSED: Duration = Duration::from_millis(150);
 /// The lock-screen preview closes itself after this long unless the caller sets a timeout.
 const DEMO_TIMEOUT: Duration = Duration::from_secs(60);
 /// Wake-up period while animating (~120 Hz frame pacing).
@@ -151,6 +157,16 @@ mod xkbcommon_keysyms {
     pub const SHIFT_L: u32 = 0xffe1;
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum DemoBiometric {
+    #[default]
+    Auto,
+    Face,
+    Fingerprint,
+    Key,
+    Generic,
+}
+
 /// Options for `mandara lock`.
 #[derive(Clone, Debug, Default)]
 pub struct LockOptions {
@@ -159,6 +175,9 @@ pub struct LockOptions {
     /// Demo only: close after this long (default 60 s). Ignored for a real
     /// lock, which never unlocks by itself.
     pub timeout: Option<Duration>,
+    pub design: Option<mandara_config::desktop::LockDesign>,
+    pub demo_scan: Option<DemoScanMode>,
+    pub demo_biometric: Option<DemoBiometric>,
 }
 
 /// How solid the empty field's hint is.
@@ -183,6 +202,16 @@ const COMPACT_CLOCK: f32 = 0.45;
 /// Stacked clock: line height relative to the digits and weight.
 const STACK_LINE: f32 = 0.86;
 const STACK_WEIGHT: u16 = 600;
+const BADGE_MARGIN_PX: f32 = 6.0;
+const BADGE_GLYPH_RATIO: f32 = 0.48;
+const BADGE_ACTION_RATIO: f32 = 0.45;
+const BADGE_PADLOCK_RATIO: f32 = 0.50;
+const BADGE_PADLOCK_ALPHA: f32 = 0.85;
+const AVATAR_RIM_OFFSET_PX: f32 = 3.0;
+const PILL_MERIDIAN_BOTTOM_MARGIN_PX: f32 = 8.0;
+const PILL_HALO_CLEARANCE_PX: f32 = 6.0;
+const PILL_HALO_GAP_EXTRA_PX: f32 = 16.0;
+const PILL_LIFT_FACTOR: f32 = 0.5;
 
 /// How long until the lock clock changes: the next second boundary when it
 /// shows seconds, else the next minute boundary, plus [`TICK_SLACK_MS`] so
@@ -198,8 +227,54 @@ fn until_next_tick(second: u32, subsec_ms: u32, seconds: bool) -> Duration {
     Duration::from_millis(span - into % span + TICK_SLACK_MS)
 }
 
+fn validate_options(options: &LockOptions) -> anyhow::Result<()> {
+    if !options.demo && (options.design.is_some() || options.demo_scan.is_some() || options.demo_biometric.is_some()) {
+        anyhow::bail!("--design, --demo-scan and --demo-biometric are only available with --demo");
+    }
+    Ok(())
+}
+
+struct DemoRun {
+    deadline: Instant,
+    timeout: Duration,
+    scan: Option<DemoScanMode>,
+    biometric: Option<DemoBiometric>,
+}
+
+fn resolve_initial_modality(demo: &Option<DemoRun>, minimal: bool, animation_enabled: bool) -> (ScanModality, bool) {
+    resolve_modality_with(demo, minimal, animation_enabled, || pam_inspect::inspect_system().primary_biometric())
+}
+
+fn resolve_modality_with(
+    demo: &Option<DemoRun>,
+    minimal: bool,
+    animation_enabled: bool,
+    inspect_primary: impl FnOnce() -> Option<pam_inspect::BiometricKind>,
+) -> (ScanModality, bool) {
+    if minimal || !animation_enabled {
+        return (ScanModality::Generic, false);
+    }
+    if let Some(run) = demo {
+        return match run.biometric {
+            Some(DemoBiometric::Face) => (ScanModality::Face, true),
+            Some(DemoBiometric::Fingerprint) => (ScanModality::Fingerprint, true),
+            Some(DemoBiometric::Key) => (ScanModality::SecurityKey, true),
+            Some(DemoBiometric::Generic) => (ScanModality::Generic, true),
+            None | Some(DemoBiometric::Auto) => {
+                let resolved = match inspect_primary() {
+                    Some(kind) => ScanModality::from_biometric_kind(Some(kind)),
+                    None => ScanModality::Face,
+                };
+                (resolved, false)
+            }
+        };
+    }
+    (ScanModality::from_biometric_kind(inspect_primary()), false)
+}
+
 /// Runs the locker (the `mandara lock` subcommand).
 pub fn run(options: LockOptions) -> anyhow::Result<()> {
+    validate_options(&options)?;
     if !options.demo && mandara_compositor::detect() == Some(mandara_compositor::CompositorKind::KWin) {
         if !mandara_services::sleep::dry_run() { mandara_services::plasma_lock::lock().map_err(anyhow::Error::msg)?; }
         return Ok(());
@@ -208,8 +283,14 @@ pub fn run(options: LockOptions) -> anyhow::Result<()> {
         anyhow::bail!("Mandara Lock requires a Wayland session (WAYLAND_DISPLAY is not set)");
     }
     if options.demo {
-        let deadline = Instant::now() + options.timeout.unwrap_or(DEMO_TIMEOUT);
-        let mut screen = build_screen(true, Some(deadline), false);
+        let timeout = options.timeout.unwrap_or(DEMO_TIMEOUT);
+        let demo = DemoRun {
+            deadline: Instant::now() + timeout,
+            timeout,
+            scan: options.demo_scan,
+            biometric: options.demo_biometric,
+        };
+        let mut screen = build_demo_screen(demo, options.design);
         log_outcome(mandara_core::session_lock::run(LockMode::Demo, &mut screen)?);
         return Ok(());
     }
@@ -261,22 +342,33 @@ fn log_outcome(outcome: LockOutcome) {
     }
 }
 
+fn build_demo_screen(demo: DemoRun, design: Option<mandara_config::desktop::LockDesign>) -> LockScreen {
+    let mut cfg = mandara_config::ConfigStore::open_default()
+        .map(|s| (*s.snapshot()).clone())
+        .unwrap_or_default();
+    if let Some(design) = design {
+        cfg.lock.design = design;
+    }
+    build_screen_with_config(Some(demo), false, &cfg)
+}
+
 /// Everything the lock screen needs from the config, the theme, the user's
 /// files and fonts. This is the slow, fallible part of starting: it never
 /// runs before the lock request is sent. `minimal` skips what could be what
 /// keeps the locker crashing (theme engine, wallpaper, avatar, widgets,
 /// custom look) and draws the default look.
-fn build_screen(demo: bool, deadline: Option<Instant>, minimal: bool) -> LockScreen {
-    let cfg = mandara_config::ConfigStore::open_default().map(|s| s.snapshot()).unwrap_or_default();
-    build_screen_with_config(demo, deadline, minimal, &cfg)
-}
-
-fn build_screen_with_config(demo: bool, deadline: Option<Instant>, minimal: bool, cfg: &mandara_config::ShellConfig) -> LockScreen {
+fn build_screen_with_config(
+    demo: Option<DemoRun>,
+    minimal: bool,
+    cfg: &mandara_config::ShellConfig,
+) -> LockScreen {
     mandara_i18n::set_language(cfg.general.locale.lang());
     // Date language (Studio → Date, time & location): this process never
     // runs `style::init`, so set it here too.
     crate::widgets::clock::set_locale_override(&cfg.datetime.time_locale);
-    mandara_core::spring::set_time_scale(cfg.motion.speed);
+    if !minimal {
+        mandara_core::spring::set_time_scale(cfg.motion.speed);
+    }
     let dark = cfg.theme.mode.is_dark();
     let palette = if minimal {
         mandara_theme::engine::default_palette(dark)
@@ -284,14 +376,30 @@ fn build_screen_with_config(demo: bool, deadline: Option<Instant>, minimal: bool
         ThemeEngine::new(cfg.theme.source.clone(), dark, cfg.theme.adjustments).target().clone()
     };
     let user = current_user();
-    let make: fn() -> Box<dyn Authenticator> = if demo {
-        || Box::new(DemoAuthenticator { delay: DEMO_AUTH_DELAY })
-    } else {
-        || Box::new(PamAuthenticator::system())
+    let is_demo = demo.is_some();
+    let deadline = demo.as_ref().map(|run| run.deadline);
+    let (auth, demo_cancel) = match &demo {
+        Some(run) => {
+            let cancel = DemoCancel::new();
+            let cancel_for_worker = cancel.clone();
+            let scan_mode = run.scan;
+            let scan_delay = match scan_mode {
+                Some(DemoScanMode::Scan) => run.timeout,
+                _ => DEMO_SCAN_DELAY,
+            };
+            let worker = AuthWorker::new(move || -> Box<dyn Authenticator> {
+                Box::new(DemoAuthenticator::with_scan(DEMO_AUTH_DELAY, scan_delay, scan_mode, Some(&cancel_for_worker)))
+            });
+            (worker, Some(cancel))
+        }
+        None => (AuthWorker::new(|| Box::new(PamAuthenticator::system())), None),
     };
+    let animation_enabled = cfg.lock.biometric_animation
+        || demo.as_ref().is_some_and(|r| r.scan.is_some() || r.biometric.is_some());
+    let (default_modality, modality_locked) = resolve_initial_modality(&demo, minimal, animation_enabled);
     let typography = if minimal { mandara_config::TypographyConfig::default() } else { cfg.typography.clone() };
     let mut screen = LockScreen::new(
-        demo,
+        is_demo,
         palette,
         // Typography → Lock screen fonts (else the display / UI fonts).
         Fonts {
@@ -302,10 +410,19 @@ fn build_screen_with_config(demo: bool, deadline: Option<Instant>, minimal: bool
         },
         cfg.general.clock_24h,
         user,
-        AuthWorker::new(make),
+        auth,
         None,
         deadline,
     );
+    screen.default_modality = default_modality;
+    screen.modality_locked = modality_locked;
+    screen.scan.set_modality(default_modality);
+    if let Some(run) = demo {
+        screen.demo_scan = run.scan;
+        screen.pending_demo_scan = run.scan;
+        screen.demo_biometric_explicit = run.biometric.is_some();
+        screen.demo_cancel = demo_cancel;
+    }
     if let Ok(alpha) = std::env::var(SOFT_ALPHA_ENV)
         && let Ok(alpha) = alpha.parse::<f32>()
     {
@@ -384,7 +501,7 @@ impl LockApp for SessionLocker {
             // Next, the marker: the shell holds a suspend back until it exists,
             // and theme/wallpaper/avatar loading below must not delay it.
             write_marker();
-            let mut screen = build_screen_with_config(false, None, self.minimal, &cfg);
+            let mut screen = build_screen_with_config(None, self.minimal, &cfg);
             screen.grace = grace::Grace::from_env();
             if let Some((sleep_rx, wake_fd)) = sleep_observer {
                 screen.attach_sleep_observer(sleep_rx, wake_fd);
@@ -729,6 +846,45 @@ pub struct LockScreen {
     /// Eventfd paired with `sleep_rx` so `PrepareForSleep` wakes the Wayland
     /// `poll` loop immediately without idle polling.
     wake_fd: Option<Arc<wake::WakeFd>>,
+    scan: scan::ScanIndicator,
+    default_modality: ScanModality,
+    modality_locked: bool,
+    saw_pam_message: bool,
+    saw_pam_error: bool,
+    demo_scan: Option<DemoScanMode>,
+    pending_demo_scan: Option<DemoScanMode>,
+    demo_biometric_explicit: bool,
+    demo_cancel: Option<DemoCancel>,
+}
+
+impl Drop for LockScreen {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.demo_cancel {
+            cancel.cancel();
+        }
+    }
+}
+
+fn is_multistep_challenge_prompt(prompt: &PamPrompt) -> bool {
+    if !prompt.secret {
+        return true;
+    }
+    const CHALLENGE_SUBSTRS: &[&str] = &["smartcard", "yubikey", "fido"];
+    const CHALLENGE_PHRASES: &[&str] = &[
+        "pin",
+        "otp",
+        "code",
+        "passcode",
+        "token",
+        "challenge",
+        "smart card",
+    ];
+    CHALLENGE_SUBSTRS
+        .iter()
+        .any(|needle| scan::contains_ascii_substr(&prompt.message, needle))
+        || CHALLENGE_PHRASES
+            .iter()
+            .any(|needle| scan::contains_ascii_phrase(&prompt.message, needle))
 }
 
 /// Size of the line under the clock, the room between its parts and what it
@@ -830,6 +986,15 @@ impl LockScreen {
             wake: wake::WakeGuard::new(),
             sleep_rx: None,
             wake_fd: None,
+            scan: scan::ScanIndicator::new(),
+            default_modality: ScanModality::Generic,
+            modality_locked: false,
+            saw_pam_message: false,
+            saw_pam_error: false,
+            demo_scan: None,
+            pending_demo_scan: None,
+            demo_biometric_explicit: false,
+            demo_cancel: None,
         }
     }
 
@@ -857,6 +1022,33 @@ impl LockScreen {
             && self.password.is_empty()
             && self.active_prompt.is_none()
             && self.note.is_none()
+            && !self.scan.is_pill_visible()
+    }
+
+    fn demo_biometric_preview(&self) -> bool {
+        self.demo && (self.demo_scan.is_some() || self.demo_biometric_explicit)
+    }
+
+    fn biometric_animation_enabled(&self) -> bool {
+        self.look.cfg.biometric_animation || self.demo_biometric_preview()
+    }
+
+    pub(super) fn is_biometric_scanning(&self) -> bool {
+        self.phase == Phase::Checking
+            && self.attempt_kind == Some(AttemptKind::Passwordless)
+            && self.scan.state() == scan::ScanState::Scanning
+    }
+
+    pub(super) fn checking_label(&self) -> &'static str {
+        if self.attempt_kind == Some(AttemptKind::Passwordless) {
+            t("Verifying…")
+        } else {
+            t("Checking…")
+        }
+    }
+
+    fn skips_auth_timeout(&self) -> bool {
+        self.demo && self.demo_scan == Some(DemoScanMode::Scan) && self.attempt_kind == Some(AttemptKind::Passwordless)
     }
 
     fn battery_status(&mut self, now: Instant) -> Option<(u8, bool)> {
@@ -1029,12 +1221,26 @@ impl LockScreen {
     }
 
     fn reject(&mut self, note: Note) {
+        self.reject_with_shake(note, WRONG_PASSWORD_SHAKE);
+    }
+
+    fn reject_with_shake(&mut self, note: Note, shake_velocity: f32) {
         if !self.look.reduced_motion {
-            self.shake.add_velocity([WRONG_PASSWORD_SHAKE, 0.0, 0.0, 0.0]);
+            self.shake.add_velocity([shake_velocity, 0.0, 0.0, 0.0]);
         }
         self.flash.snap_to(1.0);
         self.flash.set_target(0.0);
         self.note = Some(note);
+        self.dirty = true;
+    }
+
+    fn biometric_miss(&mut self, now: Instant) {
+        self.scan.miss(now, self.look.reduced_motion);
+        if !self.look.reduced_motion {
+            self.shake.add_velocity([scan::BIOMETRIC_MISS_SHAKE, 0.0, 0.0, 0.0]);
+        }
+        self.flash.snap_to(1.0);
+        self.flash.set_target(0.0);
         self.dirty = true;
     }
 
@@ -1065,7 +1271,10 @@ impl LockScreen {
             self.clear_password();
             match self.auth.respond(answer) {
                 Ok(()) => {
+                    self.scan.cancel(self.look.reduced_motion);
                     self.attempt_kind = Some(AttemptKind::Password);
+                    self.saw_pam_message = false;
+                    self.saw_pam_error = false;
                     self.checking_len = shown;
                     self.checking_since = Some(Instant::now());
                     self.spinner_elapsed = 0.0;
@@ -1082,7 +1291,7 @@ impl LockScreen {
             return;
         }
         if self.password.is_empty() {
-            if self.look.cfg.biometric_trigger.allows_enter() {
+            if self.look.cfg.biometric_trigger.allows_enter() || self.demo_biometric_preview() {
                 self.start_passwordless();
             } else {
                 self.reject(Note::Info(t("Type your password").into()));
@@ -1098,7 +1307,10 @@ impl LockScreen {
         self.clear_password();
         match self.auth.submit(&self.user.name, password) {
             Ok(()) => {
+                self.scan.cancel(self.look.reduced_motion);
                 self.attempt_kind = Some(AttemptKind::Password);
+                self.saw_pam_message = false;
+                self.saw_pam_error = false;
                 self.checking_len = shown;
                 self.checking_since = Some(Instant::now());
                 self.spinner_elapsed = 0.0;
@@ -1125,6 +1337,8 @@ impl LockScreen {
         match self.auth.start_passwordless(&self.user.name) {
             Ok(()) => {
                 self.attempt_kind = Some(AttemptKind::Passwordless);
+                self.saw_pam_message = false;
+                self.saw_pam_error = false;
                 self.checking_len = 0;
                 self.checking_since = Some(Instant::now());
                 self.spinner_elapsed = 0.0;
@@ -1132,6 +1346,9 @@ impl LockScreen {
                 self.phase = Phase::Checking;
                 self.note = None;
                 self.attempts += 1;
+                if self.biometric_animation_enabled() {
+                    self.scan.begin_scan(self.default_modality, self.look.reduced_motion);
+                }
                 self.dirty = true;
             }
             Err(err) => {
@@ -1145,11 +1362,17 @@ impl LockScreen {
     /// or its worker died) and returns to the password field. The next attempt
     /// gets a fresh worker; `note` says why, if the user should be told.
     fn abandon_attempt(&mut self, note: Option<Note>) {
+        if let Some(cancel) = &self.demo_cancel {
+            cancel.cancel();
+        }
         self.auth.abandon();
+        self.scan.cancel(self.look.reduced_motion);
         self.clear_password();
         self.phase = Phase::Idle;
         self.spinner_elapsed = 0.0;
         self.attempt_kind = None;
+        self.saw_pam_message = false;
+        self.saw_pam_error = false;
         self.active_prompt = None;
         self.checking_since = None;
         self.prompt_deadline = None;
@@ -1171,10 +1394,28 @@ impl LockScreen {
         loop {
             match self.auth.poll() {
                 AuthPoll::Event(AuthEvent::Message { text, is_error }) => {
+                    self.saw_pam_message = true;
+                    if is_error {
+                        self.saw_pam_error = true;
+                    } else if self.scan.state() == scan::ScanState::Scanning
+                        && !self.modality_locked
+                        && let Some(detected) = scan::infer_modality_from_message(&text)
+                    {
+                        self.scan.set_modality(detected);
+                    }
                     self.note = Some(if is_error { Note::Error(text) } else { Note::Info(text) });
                     self.dirty = true;
                 }
                 AuthPoll::Event(AuthEvent::Prompt(prompt)) => {
+                    let was_passwordless = self.attempt_kind == Some(AttemptKind::Passwordless);
+                    let elapsed_enough = self
+                        .checking_since
+                        .is_some_and(|since| now.saturating_duration_since(since) >= BIOMETRIC_MISS_MIN_ELAPSED);
+                    let had_biometric_activity = self.saw_pam_error || self.saw_pam_message || elapsed_enough;
+                    let is_challenge = is_multistep_challenge_prompt(&prompt);
+                    self.attempt_kind = None;
+                    self.saw_pam_message = false;
+                    self.saw_pam_error = false;
                     self.phase = Phase::Idle;
                     self.checking_since = None;
                     self.spinner_elapsed = 0.0;
@@ -1182,13 +1423,24 @@ impl LockScreen {
                     self.clear_password();
                     self.active_prompt = Some(prompt);
                     self.prompt_deadline = Some(now + PROMPT_IDLE_TIMEOUT);
-                    self.dirty = true;
+                    if self.biometric_animation_enabled()
+                        && was_passwordless
+                        && !is_challenge
+                        && had_biometric_activity
+                    {
+                        self.biometric_miss(now);
+                    } else {
+                        if was_passwordless {
+                            self.scan.cancel(self.look.reduced_motion);
+                        }
+                        self.dirty = true;
+                    }
                     break;
                 }
                 AuthPoll::Event(AuthEvent::Done(result)) => {
                     self.checking_since = None;
                     self.prompt_deadline = None;
-                    self.finish_attempt(result);
+                    self.finish_attempt(result, now);
                     self.dirty = true;
                     break;
                 }
@@ -1198,7 +1450,10 @@ impl LockScreen {
                     break;
                 }
                 AuthPoll::Pending => {
-                    if self.phase == Phase::Checking && self.checking_since.is_some_and(|since| now.saturating_duration_since(since) >= AUTH_TIMEOUT) {
+                    if self.phase == Phase::Checking
+                        && !self.skips_auth_timeout()
+                        && self.checking_since.is_some_and(|since| now.saturating_duration_since(since) >= AUTH_TIMEOUT)
+                    {
                         tracing::warn!("lock screen: the password check took longer than {AUTH_TIMEOUT:?}; giving up on it");
                         self.abandon_attempt(Some(Note::Error(t("The password check took too long — try again").into())));
                     } else if self.phase == Phase::Idle && self.prompt_deadline.is_some_and(|deadline| now >= deadline) {
@@ -1211,16 +1466,27 @@ impl LockScreen {
         }
     }
 
-    fn finish_attempt(&mut self, result: AuthResult) {
+    fn finish_attempt(&mut self, result: AuthResult, now: Instant) {
+        let was_passwordless = self.attempt_kind == Some(AttemptKind::Passwordless);
         self.attempt_kind = None;
+        self.saw_pam_message = false;
+        self.saw_pam_error = false;
         self.active_prompt = None;
         self.prompt_deadline = None;
         self.spinner_elapsed = 0.0;
         self.clear_password();
         if result.ok {
             self.phase = Phase::Unlocking;
-            self.exit.set_target(1.0);
             self.note = None;
+            if was_passwordless && self.biometric_animation_enabled() {
+                self.scan.succeed(now, self.look.reduced_motion);
+                if self.scan.hold_deadline().is_none() {
+                    self.exit.set_target(1.0);
+                }
+            } else {
+                self.scan.cancel(self.look.reduced_motion);
+                self.exit.set_target(1.0);
+            }
             return;
         }
         self.phase = Phase::Idle;
@@ -1234,8 +1500,20 @@ impl LockScreen {
             .find(|(_, error)| *error)
             .map(|(m, _)| m.clone())
             .or(result.error)
-            .unwrap_or_else(|| t("Wrong password").into());
-        self.reject(Note::Error(text));
+            .unwrap_or_else(|| {
+                if was_passwordless {
+                    t("Couldn't verify. Enter your password.").into()
+                } else {
+                    t("Wrong password").into()
+                }
+            });
+        if was_passwordless && self.biometric_animation_enabled() {
+            self.scan.miss(now, self.look.reduced_motion);
+            self.reject_with_shake(Note::Error(text), scan::BIOMETRIC_MISS_SHAKE);
+        } else {
+            self.scan.cancel(self.look.reduced_motion);
+            self.reject(Note::Error(text));
+        }
     }
 
     #[cfg(test)]
@@ -1375,7 +1653,7 @@ impl LockScreen {
         let inside = self.phase == Phase::Idle && self.active_prompt.is_none() && self.grace.as_ref().is_some_and(grace::Grace::holds);
         if inside {
             self.unlocking_with = self.grace.take();
-            self.finish_attempt(AuthResult { ok: true, error: None, messages: Vec::new() });
+            self.finish_attempt(AuthResult { ok: true, error: None, messages: Vec::new() }, Instant::now());
             self.dirty = true;
         }
         inside
@@ -1437,6 +1715,7 @@ impl LockApp for LockScreen {
                 } else {
                     self.clear_password();
                     self.note = None;
+                    self.scan.cancel(self.look.reduced_motion);
                 }
             }
             keys::RETURN | keys::KP_ENTER => self.submit(),
@@ -1454,6 +1733,9 @@ impl LockApp for LockScreen {
             _ if key.ctrl || key.alt => {}
             _ => {
                 let printable: String = key.utf8.chars().filter(|c| !c.is_control()).collect();
+                if !printable.is_empty() && self.scan.is_active() {
+                    self.scan.cancel(self.look.reduced_motion);
+                }
                 for c in printable.chars() {
                     if self.password.len() + c.len_utf8() > MAX_PASSWORD {
                         break;
@@ -1480,6 +1762,9 @@ impl LockApp for LockScreen {
     fn locked(&mut self) {
         if let Some(grace) = &mut self.grace {
             grace.start();
+        }
+        if self.demo && self.pending_demo_scan.take().is_some() {
+            self.start_passwordless();
         }
     }
 
@@ -1549,8 +1834,15 @@ impl LockApp for LockScreen {
         if self.phase == Phase::Checking && !self.look.reduced_motion {
             self.spinner_elapsed +=
                 dt * mandara_core::spring::time_scale() * mandara_core::spring::surface_speed();
-        } else {
+        } else if self.phase != Phase::Checking {
             self.spinner_elapsed = 0.0;
+        }
+        let scan_step = self.scan.step(dt, now, self.look.reduced_motion);
+        if scan_step.hold_just_finished || scan_step.dirty {
+            self.dirty = true;
+        }
+        if self.phase == Phase::Unlocking && self.scan.hold_deadline().is_none() {
+            self.exit.set_target(1.0);
         }
         let mut moving = false;
         self.morph.set_target(match self.phase {
@@ -1572,7 +1864,10 @@ impl LockApp for LockScreen {
         };
         let popping = animate && self.is_secret_input() && (self.typed.last().is_some_and(|t| now.duration_since(*t) < symbol_window) || self.fades.active(now, animate));
         let was_animating = self.animating;
-        self.animating = moving || popping || (self.phase == Phase::Checking && !self.look.reduced_motion);
+        self.animating = moving
+            || popping
+            || scan_step.animating
+            || (self.phase == Phase::Checking && !self.look.reduced_motion);
         if was_animating && !self.animating {
             self.dirty = true;
         }
@@ -1689,9 +1984,14 @@ impl LockApp for LockScreen {
         }
         if self.phase == Phase::Checking {
             wait = wait.min(LOAD_POLL);
-            if let Some(since) = self.checking_since {
+            if !self.skips_auth_timeout()
+                && let Some(since) = self.checking_since
+            {
                 wait = wait.min((since + AUTH_TIMEOUT).saturating_duration_since(now));
             }
+        }
+        if let Some(d) = self.scan.next_deadline() {
+            wait = wait.min(d.saturating_duration_since(now));
         }
         if let Some(d) = self.prompt_deadline {
             wait = wait.min(d.saturating_duration_since(now));
@@ -1750,6 +2050,7 @@ impl LockApp for LockScreen {
                     prev_auth_rect: DamageRect::EMPTY,
                     prev_avatar_rect: DamageRect::EMPTY,
                     prev_avatar_pose: None,
+                    prev_pill_rect: DamageRect::EMPTY,
                     last_used: visit,
                 },
             );
@@ -1763,6 +2064,7 @@ impl LockApp for LockScreen {
                 entry.scene.prev_auth_rect = DamageRect::EMPTY;
                 entry.scene.prev_avatar_rect = DamageRect::EMPTY;
                 entry.scene.prev_avatar_pose = None;
+                entry.scene.prev_pill_rect = DamageRect::EMPTY;
             }
             self.draw_uncached(info, pm, now);
             return full_list;
@@ -1818,6 +2120,7 @@ impl LockApp for LockScreen {
                     prev_auth_rect: DamageRect::EMPTY,
                     prev_avatar_rect: DamageRect::EMPTY,
                     prev_avatar_pose: None,
+                    prev_pill_rect: DamageRect::EMPTY,
                     last_used: visit,
                 },
             );
@@ -1856,13 +2159,14 @@ impl LockApp for LockScreen {
 
         if key_matches && was_settled && soft_unchanged {
             let idx = scene_idx.expect("matched scene index");
-            let (layout, prev_auth_rect, prev_avatar_rect, prev_avatar_pose) = {
+            let (layout, prev_auth_rect, prev_avatar_rect, prev_avatar_pose, prev_pill_rect) = {
                 let scene = &self.output_scenes[idx].scene;
                 (
                     scene.layout,
                     scene.prev_auth_rect,
                     scene.prev_avatar_rect,
                     scene.prev_avatar_pose,
+                    scene.prev_pill_rect,
                 )
             };
             let (regions, new_avatar_pose) = match layout {
@@ -1870,7 +2174,7 @@ impl LockApp for LockScreen {
                 cache::SceneLayout::Lower(ll) => (self.lower_dynamic_regions(&ll, (w, h)), None),
                 cache::SceneLayout::Unfocused => (cache::DynamicRegions::default(), None),
             };
-            let plan = regions.plan_frame(prev_auth_rect, prev_avatar_rect, repair, (w, h));
+            let plan = regions.plan_frame(prev_auth_rect, prev_avatar_rect, prev_pill_rect, repair, (w, h));
             let can_partial = self.output_scenes[idx]
                 .scene
                 .patches
@@ -1892,6 +2196,9 @@ impl LockApp for LockScreen {
                         if plan.draw_auth {
                             self.draw_material_auth(info, pm, now, &ml, 1.0, &tonal);
                         }
+                        if plan.draw_pill {
+                            self.draw_floating_pill(pm, ml.pill, info.scale, 1.0);
+                        }
                     }
                     cache::SceneLayout::Lower(ll) => {
                         if plan.draw_auth {
@@ -1906,6 +2213,9 @@ impl LockApp for LockScreen {
                                 }),
                             );
                         }
+                        if plan.draw_pill {
+                            self.draw_floating_pill(pm, ll.pill, info.scale, 1.0);
+                        }
                     }
                     cache::SceneLayout::Unfocused => {}
                 }
@@ -1917,6 +2227,7 @@ impl LockApp for LockScreen {
                 scene.prev_auth_rect = regions.auth;
                 scene.prev_avatar_rect = regions.avatar;
                 scene.prev_avatar_pose = new_avatar_pose;
+                scene.prev_pill_rect = regions.pill;
                 scene.widgets_synced = Some(widgets_sync_key);
                 scene.last_used = visit;
                 scene.patches = if idle { None } else { Some(patches) };
@@ -1924,11 +2235,16 @@ impl LockApp for LockScreen {
             }
         }
 
-        let (prev_auth_rect, prev_avatar_rect, prev_avatar_pose) = if key_matches && was_settled {
+        let (prev_auth_rect, prev_avatar_rect, prev_avatar_pose, prev_pill_rect) = if key_matches && was_settled {
             let scene = &self.output_scenes[scene_idx.expect("matched scene index")].scene;
-            (scene.prev_auth_rect, scene.prev_avatar_rect, scene.prev_avatar_pose)
+            (
+                scene.prev_auth_rect,
+                scene.prev_avatar_rect,
+                scene.prev_avatar_pose,
+                scene.prev_pill_rect,
+            )
         } else {
-            (DamageRect::EMPTY, DamageRect::EMPTY, None)
+            (DamageRect::EMPTY, DamageRect::EMPTY, None, DamageRect::EMPTY)
         };
 
         let clock = self.cached_clock.take().expect("clock text populated");
@@ -1970,7 +2286,7 @@ impl LockApp for LockScreen {
             cache::SceneLayout::Lower(ll) => (self.lower_dynamic_regions(&ll, (w, h)), None),
             cache::SceneLayout::Unfocused => (cache::DynamicRegions::default(), None),
         };
-        let plan = regions.plan_frame(prev_auth_rect, prev_avatar_rect, repair, (w, h));
+        let plan = regions.plan_frame(prev_auth_rect, prev_avatar_rect, prev_pill_rect, repair, (w, h));
 
         let mut patches = if self.is_idle_at_rest() {
             None
@@ -1984,6 +2300,10 @@ impl LockApp for LockScreen {
             active_bounds.push(regions.auth.union(prev_auth_rect).clamp(w, h));
             if !regions.avatar.is_empty() || !prev_avatar_rect.is_empty() {
                 active_bounds.push(regions.avatar.union(prev_avatar_rect).clamp(w, h));
+            }
+            let pill_rect = regions.pill.union(prev_pill_rect).clamp(w, h);
+            if !pill_rect.is_empty() {
+                active_bounds.push(pill_rect);
             }
             if let Some(existing_patches) = existing.filter(|p| p.covers_all(&active_bounds)) {
                 Some(existing_patches)
@@ -2001,6 +2321,9 @@ impl LockApp for LockScreen {
                 cache::Patch::capture(pm, auth_rect).map(|auth_bg| cache::StaticPatches {
                     auth_bg,
                     avatar_bg: avatar_env.and_then(|r| cache::Patch::capture(pm, r)),
+                    pill_bg: (!pill_rect.is_empty())
+                        .then(|| cache::Patch::capture(pm, pill_rect))
+                        .flatten(),
                     resting_pill: None,
                 })
             }
@@ -2011,6 +2334,7 @@ impl LockApp for LockScreen {
                 let tonal = crate::components::tonal::Tonal::of(&self.palette);
                 self.draw_material_avatar(pm, &ml, 1.0, &tonal);
                 self.draw_material_auth(info, pm, now, &ml, 1.0, &tonal);
+                self.draw_floating_pill(pm, ml.pill, info.scale, 1.0);
             }
             cache::SceneLayout::Lower(ll) => {
                 let resting_ctx = patches.as_mut().map(|p| RestingPillCtx {
@@ -2018,6 +2342,7 @@ impl LockApp for LockScreen {
                     paint_list: &full_list,
                 });
                 self.draw_lower_dynamic(pm, now, &ll, 1.0, resting_ctx);
+                self.draw_floating_pill(pm, ll.pill, info.scale, 1.0);
             }
             cache::SceneLayout::Unfocused => {}
         }
@@ -2035,6 +2360,7 @@ impl LockApp for LockScreen {
                 prev_auth_rect: regions.auth,
                 prev_avatar_rect: regions.avatar,
                 prev_avatar_pose: new_avatar_pose,
+                prev_pill_rect: regions.pill,
                 last_used: visit,
             },
         );
@@ -2059,6 +2385,10 @@ struct LowerLayout {
     pub cx: f32,
     pub s: f32,
     pub unit: f32,
+    #[cfg(test)]
+    pub top_obstacle_y: f32,
+    #[cfg(test)]
+    pub halo_geom: Option<(f32, f32, f32)>,
     pub show_avatar: bool,
     pub custom: Option<design::Layout>,
     pub card_top: f32,
@@ -2067,6 +2397,7 @@ struct LowerLayout {
     pub ph: f32,
     pub py: f32,
     pub radius: f32,
+    pub pill: scan::PillLayout,
 }
 
 struct RestingPillCtx<'a> {
@@ -2104,16 +2435,78 @@ fn lower_note_room(lower: &LowerLayout, design: mandara_config::desktop::LockDes
     }
 }
 
-fn resolve_lower_status(note: &Option<Note>, phase: Phase) -> Option<(LowerStatusKind, &str)> {
+fn resolve_lower_status<'a>(
+    note: &'a Option<Note>,
+    phase: Phase,
+    checking_label: &'static str,
+) -> Option<(LowerStatusKind, &'a str)> {
     match note {
         Some(Note::Error(m)) => Some((LowerStatusKind::Error, m.as_str())),
         Some(Note::Info(m)) => Some((LowerStatusKind::Info, m.as_str())),
-        None if phase == Phase::Checking => Some((LowerStatusKind::Checking, t("Checking…"))),
+        None if phase == Phase::Checking => Some((LowerStatusKind::Checking, checking_label)),
         None => None,
     }
 }
 
 impl LockScreen {
+    #[expect(clippy::too_many_arguments, reason = "surface dimensions, lift, scale and obstacle bounds")]
+    fn floating_pill_layout(
+        &self,
+        fw: f32,
+        fh: f32,
+        lift: f32,
+        unit: f32,
+        top_obstacle_y: f32,
+        card_top: f32,
+        py: f32,
+        halo_geom: Option<(f32, f32, f32)>,
+    ) -> scan::PillLayout {
+        let half_h = scan::PILL_HEIGHT_PX * unit * 0.5;
+        let compact_cy = scan::PILL_COMPACT_TOP_PX * unit + half_h;
+        let default_cy = scan::PILL_TOP_MARGIN_PX * unit + half_h;
+        let base_cy = match self.look.cfg.design {
+            mandara_config::desktop::LockDesign::MaterialYou => compact_cy,
+            mandara_config::desktop::LockDesign::Meridian => {
+                let wide = fw >= fh * design::SPLIT_ASPECT;
+                let bottom_obstacle = if wide { py } else { card_top };
+                let desired = top_obstacle_y + scan::PILL_BELOW_OBSTACLE_GAP_PX * unit + half_h;
+                let max_cy = (bottom_obstacle - half_h - PILL_MERIDIAN_BOTTOM_MARGIN_PX * unit).max(compact_cy);
+                desired.clamp(compact_cy, max_cy)
+            }
+            mandara_config::desktop::LockDesign::ChromeHalo => {
+                let default_clearance = (scan::PILL_TOP_MARGIN_PX + scan::PILL_HEIGHT_PX + PILL_HALO_CLEARANCE_PX) * unit;
+                if let Some((outer_ring_top, inner_ring_top, clock_y)) = halo_geom
+                    && outer_ring_top < default_clearance
+                {
+                    let gap_top = top_obstacle_y;
+                    let gap_bottom = card_top - design::PANEL_PAD * unit;
+                    let required = scan::PILL_HEIGHT_PX * unit + PILL_HALO_GAP_EXTRA_PX * unit;
+                    if gap_bottom - gap_top >= required {
+                        (gap_top + gap_bottom) * 0.5
+                    } else {
+                        (inner_ring_top + clock_y) * 0.5
+                    }
+                } else {
+                    default_cy
+                }
+            }
+            _ => default_cy,
+        };
+        scan::PillLayout { cx: fw / 2.0, cy: base_cy + lift * PILL_LIFT_FACTOR, unit }
+    }
+
+    fn draw_floating_pill(&self, pm: &mut PixmapMut<'_>, layout: scan::PillLayout, scale: f32, alpha: f32) {
+        if !self.scan.is_pill_visible() {
+            return;
+        }
+        let ctx = scan::PaintCtx {
+            palette: &self.palette,
+            alpha,
+            scale,
+            reduced_motion: self.look.reduced_motion,
+        };
+        self.scan.draw_floating_pill(pm, layout, &ctx);
+    }
     fn draw_uncached(&mut self, info: &SurfaceInfo, pm: &mut PixmapMut<'_>, now: Instant) {
         let (w, h) = (pm.width(), pm.height());
         if !info.focused && self.look.cfg.blank_other_outputs && !self.demo {
@@ -2167,6 +2560,7 @@ impl LockScreen {
         }
         if let Some(lower) = self.draw_mandara_static(info, pm, (lift, alpha), clock_text, battery) {
             self.draw_lower_dynamic(pm, now, &lower, alpha, None);
+            self.draw_floating_pill(pm, lower.pill, s, alpha);
         }
         if self.demo {
             paint::fade(pm, presence);
@@ -2196,7 +2590,8 @@ impl LockScreen {
         let display = self.fonts.display.clone();
         let clock_font = Font { family: &display, size: clock_size, weight: if stacked { STACK_WEIGHT } else { L::CLOCK_WEIGHT }, tabular: true, tracking: -0.01 };
         let clock_y = L::CLOCK_TOP * unit + lift;
-        if stacked {
+        let has_info = !self.look.info_parts().is_empty();
+        let top_obstacle_y = if stacked {
             // Hours over minutes, centred; the date follows the block.
             let (hours, minutes) = time.split_once(':').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((time.to_string(), String::new()));
             let (_, line_h) = self.text.measure(&hours, &clock_font);
@@ -2204,7 +2599,9 @@ impl LockScreen {
             self.draw_clock_text(pm, &hours, &clock_font, cx, clock_y, p.on_surface, alpha, false);
             self.draw_clock_text(pm, &minutes, &clock_font, cx, clock_y + line_h * STACK_LINE, p.primary, alpha, true);
             let th = line_h * (1.0 + STACK_LINE);
-            self.draw_info(pm, cx, clock_y + th * 0.98, alpha, s, f32::INFINITY);
+            let info_y = clock_y + th * 0.98;
+            self.draw_info(pm, cx, info_y, alpha, s, f32::INFINITY);
+            if has_info { info_y + INFO_TEXT * s * 1.6 } else { clock_y + th }
         } else {
             let (tw, th) = self.text.measure(time, &clock_font);
             let ui_font = self.fonts.ui.clone();
@@ -2217,16 +2614,19 @@ impl LockScreen {
             if let Some(a) = ampm {
                 self.text.draw(pm, a, &ampm_font, clock_x + tw + 10.0 * s, clock_y + th * 0.62, p.on_surface_variant, alpha);
             }
-            self.draw_info(pm, cx, clock_y + th * 0.98, alpha, s, f32::INFINITY);
-        }
+            let info_y = clock_y + th * 0.98;
+            self.draw_info(pm, cx, info_y, alpha, s, f32::INFINITY);
+            if has_info { info_y + INFO_TEXT * s * 1.6 } else { clock_y + th }
+        };
         if !info.focused {
             return None;
         }
-        let lower = self.lower_layout(fw, fh, cx, lift, s, unit);
+        let lower = self.lower_layout(fw, fh, cx, lift, s, unit, top_obstacle_y, None);
         self.draw_lower_static(pm, &lower, alpha, battery);
         Some(lower)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "surface dimensions, lift, scale and obstacle bounds")]
     fn lower_layout(
         &self,
         fw: f32,
@@ -2235,6 +2635,8 @@ impl LockScreen {
         lift: f32,
         s: f32,
         unit: f32,
+        top_obstacle_y: f32,
+        halo_geom: Option<(f32, f32, f32)>,
     ) -> LowerLayout {
         let show_avatar = self.look.cfg.show_avatar && self.look.cfg.design != mandara_config::desktop::LockDesign::Meridian;
         let custom = design::layout_for(self.look.cfg.design, fw, fh, s, unit, self.rtl, show_avatar, self.look.cfg.field_width());
@@ -2250,12 +2652,17 @@ impl LockScreen {
         let py = fh / 2.0 + (L::FIELD_CENTER - L::FIELD_H / 2.0) * unit + lift * 0.6;
         let py = custom.map_or(py, |layout| layout.field_y + lift * 0.6);
         let radius = tokens.map_or(ph / 2.0, |tokens| tokens.card_radius.min(tokens.field_height / 2.0) * unit);
+        let pill = self.floating_pill_layout(fw, fh, lift, unit, top_obstacle_y, card_top, py, halo_geom);
         LowerLayout {
             fw,
             fh,
             cx,
             s,
             unit,
+            #[cfg(test)]
+            top_obstacle_y,
+            #[cfg(test)]
+            halo_geom,
             show_avatar,
             custom,
             card_top,
@@ -2264,6 +2671,7 @@ impl LockScreen {
             ph,
             py,
             radius,
+            pill,
         }
     }
     /// Renders clock text centered on `cx` according to `lock.clock_color`.
@@ -2485,7 +2893,7 @@ impl LockScreen {
                 }
             }
             let rim = paint::linear((cx - r, ay - r), (cx + r, ay + r), paint::skia(p.accent_gradient_start, 0.95 * alpha), paint::skia(p.accent_gradient_end, 0.95 * alpha));
-            paint::stroke(pm, &avatar_path(avatar_shape, cx, ay, r + 3.0 * s), &rim, 2.5 * s);
+            paint::stroke(pm, &avatar_path(avatar_shape, cx, ay, r + AVATAR_RIM_OFFSET_PX * s), &rim, 2.5 * s);
         }
 
         let name_font = Font { family: &self.fonts.ui, size: tokens.map_or(L::NAME_SIZE, |tokens| tokens.name) * unit, weight: 600, tabular: false, tracking: 0.0 };
@@ -2569,7 +2977,7 @@ impl LockScreen {
 
         let bx = px + pw - ph / 2.0;
         let by = py + ph / 2.0;
-        let br = (ph / 2.0 - 6.0 * s).max(0.0);
+        let br = (ph / 2.0 - BADGE_MARGIN_PX * s).max(0.0);
         let badge_r = br + aa_pad;
         x0 = x0.min(bx - badge_r);
         x1 = x1.max(bx + badge_r);
@@ -2582,12 +2990,13 @@ impl LockScreen {
 
         let mut y = py + ph + 14.0 * s;
         let design = self.look.cfg.design;
+        let checking_label = self.checking_label();
         {
             let Self { fonts, text, note, phase, keyboard, .. } = self;
             let note_font = Font { family: &fonts.ui, size: 14.0 * s, weight: 500, tabular: false, tracking: 0.0 };
             let note_room = lower_note_room(lower, design);
             let text_pad = 14.0 * s;
-            if let Some((_, raw)) = resolve_lower_status(note, *phase) {
+            if let Some((_, raw)) = resolve_lower_status(note, *phase, checking_label) {
                 let shown = text.shortened_cow(raw, &note_font, note_room);
                 let (tw, th) = text.measure(&shown, &note_font);
                 x0 = x0.min(cx - tw / 2.0 - text_pad);
@@ -2608,10 +3017,12 @@ impl LockScreen {
             }
         }
 
+        let pill = self.scan.pill_bounds(lower.pill, (w, h));
         cache::DynamicRegions {
             auth: DamageRect::from_f32_bounds(x0, y0, x1, y1, w, h),
             avatar: DamageRect::EMPTY,
             avatar_dirty: false,
+            pill,
         }
     }
 
@@ -2637,7 +3048,7 @@ impl LockScreen {
         let error = matches!(self.note, Some(Note::Error(_)));
         let bx = px + pw - ph / 2.0;
         let by = py + ph / 2.0;
-        let br = (ph / 2.0 - 6.0 * s).max(0.0);
+        let br = (ph / 2.0 - BADGE_MARGIN_PX * s).max(0.0);
         let spread = self.pill_shadow_spread(s);
         let cacheable_resting_pill = self.shake.value() == 0.0 && spread > 0.0;
 
@@ -2711,31 +3122,97 @@ impl LockScreen {
             }
 
             // Trailing button: lock glyph → arrow → spinner.
-            if active {
+            let match_tint = self.scan.match_tint();
+            let miss_pulse = self.scan.miss_pulse();
+            let is_matched = self.scan.state() == scan::ScanState::Matched;
+            let is_biometric_scanning = self.is_biometric_scanning();
+            let badge_ground = if design == mandara_config::desktop::LockDesign::Meridian
+                || field_style == mandara_config::desktop::LockFieldStyle::Underline
+                || (tokens.is_some() && field_style == mandara_config::desktop::LockFieldStyle::Glass)
+            {
+                p.surface_dim
+            } else if field_style == mandara_config::desktop::LockFieldStyle::Solid {
+                p.surface_container
+            } else {
+                p.surface_container_high
+            };
+
+            let ignite = scan::badge_ignite(self.scan.open());
+            let ink = if is_matched || match_tint > scan::ACTIVE_EPSILON {
+                let start = scan::mix_match_color(p.accent_gradient_start, p, match_tint);
+                let end = scan::mix_match_color(p.accent_gradient_end, p, match_tint);
+                let grad = paint::linear((bx - br, by - br), (bx + br, by + br), paint::skia(start, alpha), paint::skia(end, alpha));
+                paint::fill(pm, &paint::circle(bx, by, br), &grad);
+                let mid = start.mix(end, 0.5);
+                scan::match_ink(mid, p.on_primary, p, match_tint)
+            } else if is_biometric_scanning {
+                if ignite > scan::PILL_VISIBLE_EPSILON {
+                    let grad = paint::linear(
+                        (bx - br, by - br),
+                        (bx + br, by + br),
+                        paint::skia(p.accent_gradient_start, ignite * alpha),
+                        paint::skia(p.accent_gradient_end, ignite * alpha),
+                    );
+                    paint::fill(pm, &paint::circle(bx, by, br), &grad);
+                }
+                let mid = p.accent_gradient_start.mix(p.accent_gradient_end, 0.5);
+                let eff_bg = badge_ground.mix(mid, ignite);
+                let preferred = p.on_surface_variant.mix(p.on_primary, ignite);
+                scan::contrast_ink(eff_bg, preferred, p)
+            } else if active {
                 let grad = paint::linear((bx - br, by - br), (bx + br, by + br), paint::skia(p.accent_gradient_start, alpha), paint::skia(p.accent_gradient_end, alpha));
                 paint::fill(pm, &paint::circle(bx, by, br), &grad);
-            }
-            let ink = if active { p.on_primary } else { p.on_surface_variant };
-            match self.phase {
-                Phase::Checking => {
-                    let t = if self.look.reduced_motion { 0.0 } else { self.spinner_elapsed };
-                    let a0 = t * 7.0;
-                    let mut pb = tiny_skia::PathBuilder::new();
-                    let rr = br * 0.48;
-                    for i in 0..=24 {
-                        let a = a0 + i as f32 / 24.0 * std::f32::consts::PI * 1.4;
-                        let (x, y) = (bx + rr * a.cos(), by + rr * a.sin());
-                        if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
-                    }
-                    let mut stroke = tiny_skia::Stroke { width: 2.2 * s, ..Default::default() };
-                    stroke.line_cap = tiny_skia::LineCap::Round;
-                    if let Some(path) = pb.finish() {
-                        pm.stroke_path(&path, &paint::solid(ink, alpha), &stroke, tiny_skia::Transform::identity(), None);
-                    }
+                p.on_primary
+            } else if miss_pulse > scan::ACTIVE_EPSILON {
+                paint::fill(pm, &paint::circle(bx, by, br), &paint::solid(p.urgent_coral, miss_pulse * scan::MISS_BADGE_ALPHA * alpha));
+                let tinted_ground = scan::tint_over(badge_ground, p.urgent_coral, miss_pulse * scan::MISS_BADGE_ALPHA);
+                let preferred = p.on_surface_variant.mix(p.urgent_coral, miss_pulse * scan::MISS_INK_MIX);
+                scan::contrast_ink(tinted_ground, preferred, p)
+            } else {
+                p.on_surface_variant
+            };
+            let scan_ctx = scan::PaintCtx { palette: p, alpha, scale: s, reduced_motion: self.look.reduced_motion };
+            let glyph_r = br * BADGE_GLYPH_RATIO;
+            if is_biometric_scanning {
+                if ignite < 1.0 - scan::ACTIVE_EPSILON {
+                    draw_padlock(
+                        pm,
+                        bx,
+                        by,
+                        br * BADGE_PADLOCK_RATIO,
+                        ink,
+                        alpha * BADGE_PADLOCK_ALPHA * (1.0 - ignite),
+                        s,
+                    );
                 }
-                Phase::Unlocking => draw_check(pm, bx, by, br * 0.45, ink, alpha, s),
-                Phase::Idle if active => draw_arrow(pm, bx, by, br * 0.45, ink, alpha, s),
-                Phase::Idle => draw_padlock(pm, bx, by, br * 0.5, ink, alpha * 0.85, s),
+                self.scan.draw_quiet_badge_dot(pm, (bx, by), glyph_r, ink, &scan_ctx);
+            } else if is_matched {
+                let progress = self.scan.check_progress();
+                self.scan.draw_quiet_badge_dot(pm, (bx, by), glyph_r, ink, &scan_ctx);
+                if progress > scan::PILL_VISIBLE_EPSILON {
+                    scan::draw_progressive_check(pm, (bx, by), br * BADGE_ACTION_RATIO, progress, ink, &scan_ctx);
+                }
+            } else {
+                match self.phase {
+                    Phase::Checking => {
+                        let t = if self.look.reduced_motion { 0.0 } else { self.spinner_elapsed };
+                        let a0 = t * 7.0;
+                        let mut pb = tiny_skia::PathBuilder::new();
+                        for i in 0..=24 {
+                            let a = a0 + i as f32 / 24.0 * std::f32::consts::PI * 1.4;
+                            let (x, y) = (bx + glyph_r * a.cos(), by + glyph_r * a.sin());
+                            if i == 0 { pb.move_to(x, y) } else { pb.line_to(x, y) }
+                        }
+                        let mut stroke = tiny_skia::Stroke { width: 2.2 * s, ..Default::default() };
+                        stroke.line_cap = tiny_skia::LineCap::Round;
+                        if let Some(path) = pb.finish() {
+                            pm.stroke_path(&path, &paint::solid(ink, alpha), &stroke, tiny_skia::Transform::identity(), None);
+                        }
+                    }
+                    Phase::Unlocking => scan::draw_progressive_check(pm, (bx, by), br * BADGE_ACTION_RATIO, 1.0, ink, &scan_ctx),
+                    Phase::Idle if active => draw_arrow(pm, bx, by, br * BADGE_ACTION_RATIO, ink, alpha, s),
+                    Phase::Idle => draw_padlock(pm, bx, by, br * BADGE_PADLOCK_RATIO, ink, alpha * BADGE_PADLOCK_ALPHA, s),
+                }
             }
         }
 
@@ -2758,10 +3235,11 @@ impl LockScreen {
 
         // Status line + Caps Lock.
         let mut y = py + ph + 14.0 * s;
+        let checking_label = self.checking_label();
         let Self { fonts, palette, text, note, phase, keyboard, .. } = self;
         let note_font = Font { family: &fonts.ui, size: 14.0 * s, weight: 500, tabular: false, tracking: 0.0 };
         let note_room = lower_note_room(lower, design);
-        if let Some((kind, raw)) = resolve_lower_status(note, *phase) {
+        if let Some((kind, raw)) = resolve_lower_status(note, *phase, checking_label) {
             let shown = text.shortened_cow(raw, &note_font, note_room);
             let (ink, text_alpha) = match kind {
                 LowerStatusKind::Error => (palette.urgent_coral, alpha),
@@ -2811,16 +3289,6 @@ fn draw_arrow(pm: &mut PixmapMut<'_>, cx: f32, cy: f32, r: f32, c: Color, alpha:
     pb.line_to(cx + r * 0.25, cy + r * 0.75);
     if let Some(path) = pb.finish() {
         pm.stroke_path(&path, &line_paint(c, alpha), &round_stroke(2.2 * s), tiny_skia::Transform::identity(), None);
-    }
-}
-
-fn draw_check(pm: &mut PixmapMut<'_>, cx: f32, cy: f32, r: f32, c: Color, alpha: f32, s: f32) {
-    let mut pb = tiny_skia::PathBuilder::new();
-    pb.move_to(cx - r, cy);
-    pb.line_to(cx - r * 0.25, cy + r * 0.7);
-    pb.line_to(cx + r, cy - r * 0.65);
-    if let Some(path) = pb.finish() {
-        pm.stroke_path(&path, &line_paint(c, alpha), &round_stroke(2.4 * s), tiny_skia::Transform::identity(), None);
     }
 }
 
@@ -5342,5 +5810,589 @@ mod tests {
         s.drawn();
         assert!(!s.surface_needs_redraw(&info));
         assert_eq!(s.output_scenes.len(), 1);
+    }
+
+    fn biometric_screen(
+        design: mandara_config::desktop::LockDesign,
+        biometric_animation: bool,
+        make: impl Fn() -> Box<dyn Authenticator> + Send + Sync + 'static,
+    ) -> LockScreen {
+        let mut s = screen_with(false, make);
+        let mut look = look::LockLook::default();
+        look.cfg.design = design;
+        look.cfg.show_battery = false;
+        look.cfg.biometric_animation = biometric_animation;
+        look.cfg.biometric_trigger = LockBiometricTrigger::OnEnter;
+        s.set_look(look, None);
+        s.reveal.snap_to(1.0);
+        still_face(&mut s);
+        s
+    }
+
+    #[test]
+    fn biometric_partial_damage_parity_disjoint_regions_and_all_modalities() {
+        let info = SurfaceInfo { output: "DP-1".into(), width: 1280, height: 800, scale: 1.0, focused: true };
+        let modalities = [
+            ScanModality::Face,
+            ScanModality::Fingerprint,
+            ScanModality::SecurityKey,
+            ScanModality::Generic,
+        ];
+
+        for (idx, design) in mandara_config::desktop::LockDesign::ALL.into_iter().enumerate() {
+            let modality = modalities[idx % modalities.len()];
+            for (rtl, slots, abgr) in [(false, 2, true), (true, 3, false)] {
+                let mut s = biometric_screen(design, true, || Box::new(Accept));
+                s.rtl = rtl;
+                let now = settled();
+                s.update(now);
+
+                let mut pool = SurfacePool::new(info.clone(), slots, abgr);
+                let _ = pool.draw_and_verify(&mut s, now);
+
+                s.phase = Phase::Checking;
+                s.attempt_kind = Some(AttemptKind::Passwordless);
+                s.scan.begin_scan(modality, false);
+                s.update(now + Duration::from_millis(8));
+                s.morph.snap_to_target();
+                s.spin.snap_to_target();
+                let _ = pool.draw_and_verify(&mut s, now + Duration::from_millis(8));
+
+                s.update(now + Duration::from_millis(24));
+                let scan_dmg = pool.draw_and_verify(&mut s, now + Duration::from_millis(24));
+                let scene = &s.output_scenes.first().unwrap().scene;
+                assert!(!scene.prev_pill_rect.is_empty(), "{design:?} {modality:?}: pill rect missing");
+                assert!(
+                    !scene.prev_auth_rect.intersects(scene.prev_pill_rect),
+                    "{design:?}: auth {:?} and pill {:?} should be disjoint",
+                    scene.prev_auth_rect,
+                    scene.prev_pill_rect
+                );
+                assert_eq!(
+                    scan_dmg.as_slice().len(),
+                    2,
+                    "{design:?} {modality:?}: expected 2 disjoint damage rects, got {scan_dmg:?}"
+                );
+                assert_eq!(
+                    scan_dmg.total_area(),
+                    scene.prev_auth_rect.area() + scene.prev_pill_rect.area(),
+                    "{design:?} {modality:?}: damage merged instead of staying disjoint"
+                );
+
+                s.scan.succeed(now + Duration::from_millis(32), false);
+                s.update(now + Duration::from_millis(48));
+                let _ = pool.draw_and_verify(&mut s, now + Duration::from_millis(48));
+
+                s.phase = Phase::Idle;
+                s.attempt_kind = None;
+                s.scan.miss(now + Duration::from_millis(64), false);
+                s.update(now + Duration::from_millis(80));
+                let _ = pool.draw_and_verify(&mut s, now + Duration::from_millis(80));
+
+                s.scan.cancel(false);
+                s.update(now + Duration::from_millis(96));
+                let _ = pool.draw_and_verify(&mut s, now + Duration::from_millis(96));
+
+                let mut t = now + Duration::from_millis(96);
+                for _ in 0..160 {
+                    t += Duration::from_millis(16);
+                    s.update(t);
+                    if !s.scan.is_pill_visible() && !s.animating {
+                        break;
+                    }
+                }
+                assert!(!s.scan.is_pill_visible(), "{design:?}: pill did not retract");
+                let _ = pool.draw_and_verify(&mut s, t);
+                let _ = pool.draw_and_verify(&mut s, t + Duration::from_millis(16));
+            }
+        }
+    }
+
+    #[test]
+    fn biometric_pill_patch_is_absent_when_typing_and_zero_bytes_at_rest() {
+        for (label, width, height, scale, max_pill_bytes) in [
+            ("1080p", 1920u32, 1080u32, 1.0f32, 256 * 1024usize),
+            ("4K", 1920u32, 1080u32, 2.0f32, 512 * 1024usize),
+        ] {
+            let info = SurfaceInfo { output: "DP-1".into(), width, height, scale, focused: true };
+            let (pw, ph) = ((width as f32 * scale) as u32, (height as f32 * scale) as u32);
+            let full = DamageList::full(pw, ph);
+            let mut pm = Pixmap::new(pw, ph).unwrap();
+
+            let mut off = biometric_screen(mandara_config::desktop::LockDesign::Mandara, false, || Box::new(Accept));
+            let now = settled();
+            off.update(now);
+            type_text(&mut off, "abc");
+            off.update(now + Duration::from_millis(8));
+            let _ = off.draw_region(&info, &mut pm.as_mut(), now + Duration::from_millis(8), &full);
+            let off_patches = off.output_scenes.first().unwrap().scene.patches.as_ref().unwrap();
+            assert!(off_patches.pill_bg.is_none(), "{label}: typing with biometric_animation=false must not allocate pill_bg");
+
+            let mut on = biometric_screen(mandara_config::desktop::LockDesign::MaterialYou, true, || Box::new(Accept));
+            on.update(now);
+            on.phase = Phase::Checking;
+            on.attempt_kind = Some(AttemptKind::Passwordless);
+            on.scan.begin_scan(ScanModality::Face, false);
+            on.update(now + Duration::from_millis(8));
+            let _ = on.draw_region(&info, &mut pm.as_mut(), now + Duration::from_millis(8), &full);
+            let pill_bytes = on
+                .output_scenes
+                .first()
+                .unwrap()
+                .scene
+                .patches
+                .as_ref()
+                .and_then(|p| p.pill_bg.as_ref())
+                .map_or(0, cache::Patch::approx_bytes);
+            assert!(pill_bytes > 0 && pill_bytes < max_pill_bytes, "{label}: pill_bg {pill_bytes} B out of bounds");
+
+            on.phase = Phase::Idle;
+            on.attempt_kind = None;
+            on.scan.cancel(true);
+            on.morph.snap_to(0.0);
+            on.spin.snap_to(0.0);
+            let rest = now + Duration::from_secs(1);
+            on.update(rest);
+            let _ = on.draw_region(&info, &mut pm.as_mut(), rest, &DamageList::EMPTY);
+            assert!(
+                on.output_scenes.first().unwrap().scene.patches.is_none(),
+                "{label}: idle after scan cancel must release all patches to 0 B"
+            );
+        }
+    }
+
+    struct ChallengePam {
+        info_msg: &'static str,
+        prompt_secret: bool,
+        prompt_msg: &'static str,
+        expected: &'static str,
+    }
+
+    impl Authenticator for ChallengePam {
+        fn authenticate(&mut self, _: &str, conv: &mut dyn Conversation) -> AuthResult {
+            let _ = conv.answer(Prompt::Info(self.info_msg));
+            let prompt = if self.prompt_secret {
+                Prompt::Secret(self.prompt_msg)
+            } else {
+                Prompt::Visible(self.prompt_msg)
+            };
+            match conv.answer(prompt) {
+                Ok(Some(ans)) if ans.as_str() == self.expected => AuthResult { ok: true, error: None, messages: Vec::new() },
+                _ => AuthResult { ok: false, error: Some("denied".into()), messages: Vec::new() },
+            }
+        }
+    }
+
+    #[test]
+    fn multistep_challenge_prompts_never_trigger_biometric_miss() {
+        for (secret, msg, expected) in [
+            (false, "Password:", true),
+            (true, "PIN:", true),
+            (true, "Enter FIDO2 PIN:", true),
+            (true, "Smart card PIN:", true),
+            (true, "Smartcard secret:", true),
+            (true, "YubiKey PIN:", true),
+            (true, "Verification code:", true),
+            (true, "2FA OTP:", true),
+            (true, "Passcode:", true),
+            (true, "Security token:", true),
+            (true, "Challenge:", true),
+            (true, "Password:", false),
+            (true, "Unix password:", false),
+            (true, "Typing password:", false),
+            (true, "Opcode password:", false),
+        ] {
+            assert_eq!(
+                is_multistep_challenge_prompt(&PamPrompt { secret, message: msg.into() }),
+                expected,
+                "secret={secret} msg={msg:?}"
+            );
+        }
+
+        for biometric_animation in [false, true] {
+            for (prompt_secret, prompt_msg, answer) in [
+                (true, "Enter FIDO2 PIN:", "123456"),
+                (false, "Verification code:", "654321"),
+                (true, "Smart card PIN:", "0000"),
+            ] {
+                let mut s = biometric_screen(
+                    mandara_config::desktop::LockDesign::Mandara,
+                    biometric_animation,
+                    move || {
+                        Box::new(ChallengePam {
+                            info_msg: "Touch your YubiKey",
+                            prompt_secret,
+                            prompt_msg,
+                            expected: answer,
+                        })
+                    },
+                );
+                s.start_passwordless();
+                pump_until(&mut s, |s| s.active_prompt.is_some());
+
+                assert_eq!(s.phase, Phase::Idle);
+                assert_ne!(s.scan.state(), scan::ScanState::Missed);
+                assert_eq!(s.flash.value(), 0.0);
+                assert!(!s.shake.is_animating());
+                assert_eq!(s.shake.value(), 0.0);
+
+                type_text(&mut s, answer);
+                press(&mut s, keys::RETURN);
+                assert_eq!(settle(&mut s), AppControl::Unlock);
+            }
+        }
+    }
+
+    struct SilentFail;
+    impl Authenticator for SilentFail {
+        fn authenticate(&mut self, _: &str, _conv: &mut dyn Conversation) -> AuthResult {
+            AuthResult { ok: false, error: None, messages: Vec::new() }
+        }
+    }
+
+    #[test]
+    fn biometric_animation_off_skips_pam_inspect_and_preserves_standard_shake_and_handover() {
+        let called = Arc::new(AtomicBool::new(false));
+        let mark_called = || {
+            called.store(true, Ordering::SeqCst);
+            Some(pam_inspect::BiometricKind::Face)
+        };
+        assert_eq!(resolve_modality_with(&None, false, false, mark_called), (ScanModality::Generic, false));
+        assert!(!called.load(Ordering::SeqCst));
+        assert_eq!(resolve_modality_with(&None, true, true, mark_called), (ScanModality::Generic, false));
+        assert!(!called.load(Ordering::SeqCst));
+
+        assert_eq!(
+            resolve_modality_with(&None, false, true, || Some(pam_inspect::BiometricKind::Fingerprint)),
+            (ScanModality::Fingerprint, false)
+        );
+        assert_eq!(
+            resolve_modality_with(&None, false, true, || Some(pam_inspect::BiometricKind::SmartCard)),
+            (ScanModality::Generic, false)
+        );
+        let demo_auto = Some(DemoRun {
+            deadline: Instant::now() + DEMO_TIMEOUT,
+            timeout: DEMO_TIMEOUT,
+            scan: Some(DemoScanMode::Scan),
+            biometric: Some(DemoBiometric::Auto),
+        });
+        assert_eq!(resolve_modality_with(&demo_auto, false, true, || None), (ScanModality::Face, false));
+        assert_eq!(
+            resolve_modality_with(&demo_auto, false, true, || Some(pam_inspect::BiometricKind::SmartCard)),
+            (ScanModality::Generic, false)
+        );
+        let demo_key = Some(DemoRun {
+            deadline: Instant::now() + DEMO_TIMEOUT,
+            timeout: DEMO_TIMEOUT,
+            scan: None,
+            biometric: Some(DemoBiometric::Key),
+        });
+        assert_eq!(resolve_modality_with(&demo_key, false, true, mark_called), (ScanModality::SecurityKey, true));
+        assert!(!called.load(Ordering::SeqCst));
+
+        let mut off_fail = biometric_screen(mandara_config::desktop::LockDesign::Mandara, false, || Box::new(SilentFail));
+        off_fail.start_passwordless();
+        pump_until(&mut off_fail, |s| s.phase == Phase::Idle);
+        assert_eq!(off_fail.note, Some(Note::Error(t("Couldn't verify. Enter your password.").into())));
+        assert!(!off_fail.scan.is_pill_visible());
+        let t0 = Instant::now();
+        off_fail.update(t0);
+        off_fail.update(t0 + Duration::from_millis(16));
+        let off_shake = off_fail.shake.value().abs();
+
+        let mut on_fail = biometric_screen(mandara_config::desktop::LockDesign::Mandara, true, || Box::new(SilentFail));
+        on_fail.start_passwordless();
+        pump_until(&mut on_fail, |s| s.phase == Phase::Idle);
+        assert_eq!(on_fail.scan.state(), scan::ScanState::Missed);
+        on_fail.update(t0);
+        on_fail.update(t0 + Duration::from_millis(16));
+        let on_shake = on_fail.shake.value().abs();
+        assert!(off_shake > on_shake * 1.5, "off mode should keep standard reject shake ({off_shake}) > biometric miss shake ({on_shake})");
+
+        let release = Arc::new(AtomicBool::new(true));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let r = Arc::clone(&release);
+        let a = Arc::clone(&attempts);
+        let mut off_prompt = biometric_screen(mandara_config::desktop::LockDesign::Mandara, false, move || {
+            Box::new(BiometricThenPassword {
+                release_scan: Arc::clone(&r),
+                scan_succeeds: false,
+                password_attempts: Arc::clone(&a),
+            })
+        });
+        off_prompt.start_passwordless();
+        pump_until(&mut off_prompt, |s| s.active_prompt.is_some());
+        assert!(!off_prompt.shake.is_animating());
+        assert_eq!(off_prompt.flash.value(), 0.0);
+        assert_eq!(off_prompt.scan.state(), scan::ScanState::Idle);
+
+        let r2 = Arc::clone(&release);
+        let a2 = Arc::clone(&attempts);
+        let mut on_prompt = biometric_screen(mandara_config::desktop::LockDesign::Mandara, true, move || {
+            Box::new(BiometricThenPassword {
+                release_scan: Arc::clone(&r2),
+                scan_succeeds: false,
+                password_attempts: Arc::clone(&a2),
+            })
+        });
+        on_prompt.start_passwordless();
+        pump_until(&mut on_prompt, |s| s.active_prompt.is_some());
+        assert_eq!(on_prompt.scan.state(), scan::ScanState::Missed);
+        assert!(on_prompt.shake.is_animating());
+        assert!(on_prompt.flash.value() > 0.9);
+    }
+
+    #[test]
+    fn floating_pill_clearance_across_all_designs_viewports_and_clock_scales() {
+        use mandara_config::desktop::LockDesign;
+
+        let mut s = screen(false);
+        s.reveal.snap_to(1.0);
+        s.phase = Phase::Checking;
+        s.attempt_kind = Some(AttemptKind::Passwordless);
+        s.scan.begin_scan(ScanModality::Face, true);
+        let clock_ref = ("12:00", None, Some("Friday, 20 March"));
+
+        for (w, h) in [
+            (640u32, 480u32),
+            (800, 600),
+            (800, 1280),
+            (1480, 1000),
+            (1920, 1080),
+            (2560, 1440),
+            (3440, 1440),
+            (3840, 2160),
+        ] {
+            let info = SurfaceInfo { output: "TEST-1".into(), width: w, height: h, scale: 1.0, focused: true };
+            let mut pm = Pixmap::new(w, h).unwrap();
+
+            for design in LockDesign::ALL {
+                for show_avatar in [true, false] {
+                    if design == LockDesign::Meridian && show_avatar {
+                        continue;
+                    }
+                    for clock_scale in [0.6f32, 0.7, 1.0, 1.3, 1.5] {
+                        let mut look = look::LockLook::default();
+                        look.cfg.design = design;
+                        look.cfg.show_avatar = show_avatar;
+                        look.cfg.show_date = true;
+                        look.cfg.clock_scale = clock_scale;
+                        look.cfg.background = mandara_config::desktop::LockBackground::Color;
+                        look.cfg.show_battery = false;
+                        look.cfg.biometric_animation = true;
+                        look.snapshot = look::Snapshot {
+                            weather: Some("24°C".into()),
+                            media: Some("Corniche Radio".into()),
+                            notifications: 3,
+                        };
+                        s.set_look(look, None);
+                        s.look.time_pattern = "12:00".into();
+                        s.look.custom_time = true;
+
+                        let layout = if design == LockDesign::MaterialYou {
+                            cache::SceneLayout::Material(
+                                s.draw_material_static(&info, &mut pm.as_mut(), (0.0, 1.0, 1.0), clock_ref, None)
+                                    .expect("material layout"),
+                            )
+                        } else if design.tokens().is_some() {
+                            cache::SceneLayout::Lower(
+                                s.draw_design_static(&info, &mut pm.as_mut(), (0.0, 1.0), clock_ref, None)
+                                    .expect("design layout"),
+                            )
+                        } else {
+                            cache::SceneLayout::Lower(
+                                s.draw_mandara_static(&info, &mut pm.as_mut(), (0.0, 1.0), clock_ref, None)
+                                    .expect("mandara layout"),
+                            )
+                        };
+
+                        let pill_layout = match layout {
+                            cache::SceneLayout::Material(ml) => ml.pill,
+                            cache::SceneLayout::Lower(lower) => lower.pill,
+                            cache::SceneLayout::Unfocused => panic!("expected focused layout"),
+                        };
+                        let pill_rect = s.scan.pill_bounds(pill_layout, (w, h));
+                        assert!(!pill_rect.is_empty());
+                        assert!(pill_rect.x + pill_rect.width <= w);
+                        assert!(pill_rect.y + pill_rect.height <= h);
+
+                        match layout {
+                            cache::SceneLayout::Material(ml) => {
+                                let pill_bottom = ml.pill.cy + scan::PILL_HEIGHT_PX * ml.pill.unit * 0.5;
+                                let shadow_bottom = pill_bottom
+                                    + scan::PILL_SHADOW_SPREAD_PX * scan::PILL_SHADOW_BOTTOM_FACTOR * ml.pill.unit;
+                                let date_top = 64.0 * ml.unit;
+                                assert!(
+                                    shadow_bottom <= date_top + 0.01,
+                                    "MaterialYou {w}x{h} scale={clock_scale}: pill shadow bottom {shadow_bottom} overlaps date top {date_top}"
+                                );
+                            }
+                            cache::SceneLayout::Lower(lower) => {
+                                let half_h = scan::PILL_HEIGHT_PX * lower.pill.unit * 0.5;
+                                let pill_top = lower.pill.cy - half_h;
+                                let pill_bottom = lower.pill.cy + half_h;
+                                match design {
+                                    LockDesign::Meridian => {
+                                        let wide = lower.fw >= lower.fh * design::SPLIT_ASPECT;
+                                        let bottom_obstacle = if wide { lower.py } else { lower.card_top };
+                                        assert!(pill_top >= lower.top_obstacle_y - 0.5);
+                                        assert!(pill_bottom <= bottom_obstacle + 0.5);
+                                    }
+                                    LockDesign::Mandara => {
+                                        assert!(pill_bottom <= L::DATE_TOP * lower.unit);
+                                    }
+                                    LockDesign::MidnightCard | LockDesign::Ghostline => {
+                                        assert!(pill_bottom <= L::CLOCK_TOP * lower.unit);
+                                    }
+                                    LockDesign::ChromeHalo => {
+                                        assert!(pill_top >= 0.0 && pill_bottom <= lower.fh);
+                                        if let Some((outer_ring_top, inner_ring_top, clock_y)) = lower.halo_geom {
+                                            let card_edge = lower.card_top - design::PANEL_PAD * lower.unit;
+                                            let above_outer = pill_bottom <= outer_ring_top + 0.5;
+                                            let between_ring_and_card = pill_top >= lower.top_obstacle_y - 0.5
+                                                && pill_bottom <= card_edge + 0.5;
+                                            let halo_r = clock_y;
+                                            let ring_cy = inner_ring_top + halo_r;
+                                            let chord_at = |y: f32| {
+                                                let dy = y - ring_cy;
+                                                2.0 * (halo_r * halo_r - dy * dy).max(0.0).sqrt()
+                                            };
+                                            let pill_max_w = scan::PILL_MISS_WIDTH_PX * lower.pill.unit;
+                                            let inside_upper_dome = pill_top >= inner_ring_top + 0.5
+                                                && pill_bottom <= clock_y - 0.5
+                                                && chord_at(pill_top) >= pill_max_w
+                                                && chord_at(pill_bottom) >= pill_max_w;
+                                            assert!(
+                                                above_outer || between_ring_and_card || inside_upper_dome,
+                                                "ChromeHalo {w}x{h} avatar={show_avatar} clock_scale={clock_scale}: pill ({pill_top}..{pill_bottom}) missed all 3 clear zones (outer={outer_ring_top}, inner={inner_ring_top}, clock_y={clock_y}, obstacle={}, card_edge={card_edge})",
+                                                lower.top_obstacle_y
+                                            );
+                                        }
+                                    }
+                                    LockDesign::MaterialYou => unreachable!(),
+                                }
+                            }
+                            cache::SceneLayout::Unfocused => panic!("expected focused layout"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reduced_motion_biometric_match_has_zero_hold_and_miss_wakes_at_deadline() {
+        let release = Arc::new(AtomicBool::new(true));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let r = Arc::clone(&release);
+        let a = Arc::clone(&attempts);
+        let mut s = biometric_screen(mandara_config::desktop::LockDesign::Mandara, true, move || {
+            Box::new(BiometricThenPassword {
+                release_scan: Arc::clone(&r),
+                scan_succeeds: true,
+                password_attempts: Arc::clone(&a),
+            })
+        });
+        s.look.reduced_motion = true;
+        s.start_passwordless();
+        pump_until(&mut s, |s| s.phase == Phase::Unlocking);
+        assert_eq!(s.scan.state(), scan::ScanState::Matched);
+        assert_eq!(s.scan.check_progress(), 1.0);
+        assert_eq!(s.scan.hold_deadline(), None);
+        assert_eq!(s.exit.target(), 1.0);
+
+        let mut miss_s = biometric_screen(mandara_config::desktop::LockDesign::Mandara, true, || Box::new(SilentFail));
+        miss_s.look.reduced_motion = true;
+        miss_s.start_passwordless();
+        pump_until(&mut miss_s, |s| s.phase == Phase::Idle);
+        assert_eq!(miss_s.scan.state(), scan::ScanState::Missed);
+        miss_s.flash.snap_to(0.0);
+        let now = Instant::now();
+        miss_s.update(now);
+        assert!(!miss_s.animating);
+        let deadline = miss_s.scan.next_deadline().expect("miss hold deadline");
+        assert!(miss_s.next_wakeup(now) <= deadline.saturating_duration_since(now) + Duration::from_millis(1));
+        miss_s.update(deadline + Duration::from_millis(1));
+        assert_eq!(miss_s.scan.state(), scan::ScanState::Idle);
+        assert!(!miss_s.scan.is_pill_visible());
+    }
+
+    #[test]
+    fn typing_cancels_active_biometric_scan_without_losing_keys_or_late_unlock() {
+        let release = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let r = Arc::clone(&release);
+        let f = Arc::clone(&finished);
+        let made = Arc::new(AtomicUsize::new(0));
+        let mut s = biometric_screen(mandara_config::desktop::LockDesign::Mandara, true, move || -> Box<dyn Authenticator> {
+            if made.fetch_add(1, Ordering::AcqRel) == 0 {
+                Box::new(HungBiometricAcceptsLate { release: Arc::clone(&r), finished: Arc::clone(&f) })
+            } else {
+                Box::new(Accept)
+            }
+        });
+        s.start_passwordless();
+        pump_until(&mut s, |s| s.note == Some(Note::Info("Look at the camera".into())));
+        assert_eq!(s.scan.state(), scan::ScanState::Scanning);
+        assert_eq!(s.scan.modality(), ScanModality::Face);
+
+        type_text(&mut s, "o");
+        assert_eq!(s.phase, Phase::Idle);
+        assert_eq!(s.scan.state(), scan::ScanState::Idle);
+        assert_eq!(s.password.as_str(), "o");
+
+        release.store(true, Ordering::Release);
+        let start = Instant::now();
+        while !finished.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(s.update(Instant::now()), AppControl::Continue);
+        assert_eq!(s.phase, Phase::Idle);
+
+        type_text(&mut s, "pen sesame");
+        assert_eq!(s.password.as_str(), "open sesame");
+        press(&mut s, keys::RETURN);
+        assert_eq!(settle(&mut s), AppControl::Unlock);
+    }
+
+    #[test]
+    fn demo_options_validation_and_demo_scan_empty_enter_replay() {
+        assert!(validate_options(&LockOptions::default()).is_ok());
+        assert!(validate_options(&LockOptions { demo: false, design: Some(mandara_config::desktop::LockDesign::Meridian), ..Default::default() }).is_err());
+        assert!(validate_options(&LockOptions { demo: false, demo_scan: Some(DemoScanMode::Scan), ..Default::default() }).is_err());
+        assert!(validate_options(&LockOptions { demo: false, demo_biometric: Some(DemoBiometric::Face), ..Default::default() }).is_err());
+        assert!(validate_options(&LockOptions {
+            demo: true,
+            design: Some(mandara_config::desktop::LockDesign::Meridian),
+            demo_scan: Some(DemoScanMode::Miss),
+            demo_biometric: Some(DemoBiometric::Fingerprint),
+            ..Default::default()
+        }).is_ok());
+
+        let mut cfg = mandara_config::ShellConfig::default();
+        cfg.lock.biometric_animation = false;
+        cfg.lock.biometric_trigger = LockBiometricTrigger::Off;
+        let run = DemoRun {
+            deadline: Instant::now() + DEMO_TIMEOUT,
+            timeout: DEMO_TIMEOUT,
+            scan: Some(DemoScanMode::Scan),
+            biometric: None,
+        };
+        let mut s = build_screen_with_config(Some(run), true, &cfg);
+        assert!(s.demo_biometric_preview());
+        assert!(s.biometric_animation_enabled());
+
+        s.locked();
+        assert_eq!(s.phase, Phase::Checking);
+        assert_eq!(s.attempt_kind, Some(AttemptKind::Passwordless));
+        assert_eq!(s.scan.state(), scan::ScanState::Scanning);
+
+        s.abandon_attempt(None);
+        assert_eq!(s.phase, Phase::Idle);
+        press(&mut s, keys::RETURN);
+        assert_eq!(s.phase, Phase::Checking);
+        assert_eq!(s.attempt_kind, Some(AttemptKind::Passwordless));
+        assert_eq!(s.scan.state(), scan::ScanState::Scanning);
     }
 }

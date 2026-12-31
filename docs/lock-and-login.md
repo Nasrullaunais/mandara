@@ -113,6 +113,8 @@ changes; an empty collection starts no painter or weather service.
   and a round button beside it that squares off and shows Material's loading
   shape while the password is checked. Anything that runs
   `loginctl lock-session` locks it; preview it with `mandara lock --demo`.
+  The lock screen follows your global **Animation speed** and **Reduce motion**
+  settings.
   The lock goes up first (plain black) and the look follows once it is
   loaded. A password check that hangs is given up on after 30 seconds, or
   at once with Esc. Live PAM messages appear while checking, and multi-step
@@ -143,6 +145,36 @@ changes; an empty collection starts no painter or weather service.
     read-only **Lock PAM stack** card showing which service file is active and
     whether a biometric or passwordless module was detected; Mandara never
     modifies `/etc/pam.d/`.
+  - **Biometric unlock animation** (`lock.biometric_animation`, default
+    `false`): off by default so passwordless PAM checks keep instant unlock
+    with no extra animation, no prompt-handover shake, and no startup PAM file
+    inspection. Even with the animation off, passwordless checks display
+    "Verifying…" while running, show "Couldn't verify. Enter your password."
+    if a passwordless check fails without a PAM error message, Studio's Lock
+    PAM stack card also detects `pam_fprint`, `pam_face` and
+    `pam_face_authentication`, and pressing empty Enter in plain
+    `mandara lock --demo` simulates a passwordless unlock when
+    `lock.biometric_trigger` is enabled. Opt in under
+    *Studio → Login & Lock Screens → Lock → Unlock* (or set `biometric_animation = true`
+    under `[lock]` in `config.toml`) to show a unified floating biometric pill
+    at the top of the screen while a biometric check runs across all six
+    designs, leaving your avatar, clock and card untouched. Mandara Lock
+    matches the pill's animation to your PAM stack and live PAM messages:
+    **face recognition** shows an expressive looking-around face with eye-gaze
+    tracking and natural blinks while searching, morphing into a snappy smile
+    and liquid emerald checkmark on match or a warm coral head-shake on miss;
+    **fingerprint** sweeps a luminous wave across biometric ridges; **security
+    keys** pulse a capacitive touch pad; and other passwordless modules show a
+    clean optical aperture. While the pill is active, the password field's
+    trailing button shows a quiet synchronized indicator dot. With **Reduce
+    motion** on, the pill stays still with no pulse, pause or shake.
+  - Try any scan state or modality safely without locking (this previews the
+    animation even when `biometric_animation = false`):
+    `mandara lock --demo --demo-scan <scan|match|miss>`, and add
+    `--demo-biometric <auto|face|fingerprint|key|generic>` (default `auto`
+    inspects your PAM stack, or previews face recognition when no biometric
+    module is configured) and `--design <name>` to preview any of the six
+    designs.
 - **Password symbols**: on both screens each typed character defaults to
   popping in as one of ten small soft shapes after Material 3's expressive
   shape set (circle, rounded square, triangle, diamond, pentagon, arch,

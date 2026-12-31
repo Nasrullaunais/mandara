@@ -8,7 +8,20 @@ About → What's new shows it too.
 
 Fixes translucent corner flare and hover tab leaks on the wallpaper-frosted Main Menu.
 Maintenance now matches your Screenshot text recognition setting when checking
-and repairing OCR models.
+and repairing OCR models. The lock screen can now show an opt-in floating
+animation while verifying your face, fingerprint, or security key.
+
+### New
+
+- **Floating biometric unlock animation.** Turn on *Biometric unlock animation*
+  in Studio → Login & Lock Screens → Lock (`lock.biometric_animation`, off by
+  default so unlock stays instant) to see a small glass pill at the top of any
+  lock screen design while verifying your face, fingerprint, or security key.
+  It morphs into a green checkmark on a match, shakes on a miss, adapts to
+  light and dark backgrounds, and stays still with *Reduce motion* on. Preview
+  any state, device style, or design safely without locking using
+  `mandara lock --demo` with `--demo-scan`, `--demo-biometric`, and `--design`.
+  Thanks to @Nasrullaunais.
 
 ### Improved
 
@@ -18,6 +31,14 @@ and repairing OCR models.
   password frames, battery readings refresh every 5 seconds, and the lock
   screen now follows Animation speed and freezes the checking spinner and
   wrong-password shake under Reduce motion.
+- **Clearer passwordless lock-screen status and detection.** Even with
+  *Biometric unlock animation* off, passwordless checks now show "Verifying..."
+  instead of "Checking...", a failed passwordless check without a PAM error
+  message shows "Couldn't verify. Enter your password." instead of "Wrong
+  password", Studio's Lock PAM stack card also recognizes `pam_fprint`,
+  `pam_face`, and `pam_face_authentication`, and pressing Enter on an empty
+  field in `mandara lock --demo` simulates a passwordless unlock when biometric
+  trigger is enabled.
 
 ### Fixed
 

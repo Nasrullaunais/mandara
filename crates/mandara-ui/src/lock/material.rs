@@ -27,7 +27,7 @@ use tiny_skia::PixmapMut;
 
 use super::cache;
 use super::paint::{self, Font};
-use super::{L, LockScreen, MAX_AUTH_SHAKE_PX, Note, Phase, initials};
+use super::{L, LockScreen, MAX_AUTH_SHAKE_PX, Note, Phase, initials, scan};
 use crate::components::motion::Feel;
 use crate::components::tonal::Tonal;
 use crate::components::{ButtonDesign, InputDesign, buttons, inputs};
@@ -75,6 +75,8 @@ const FIELD_ALPHA: f32 = 0.96;
 /// The password symbols' text size in the field.
 const SYMBOL_TEXT: f32 = 20.0;
 const BUTTON_GAP: f32 = 8.0;
+const BUTTON_GLYPH_RATIO: f32 = 0.22;
+const BUTTON_PADLOCK_SCALE: f32 = 1.1;
 const LABEL_SIZE: f32 = 11.5;
 const SUPPORT_H: f32 = 24.0;
 const SUPPORT_SIZE: f32 = 12.5;
@@ -216,11 +218,13 @@ pub(super) struct MaterialLayout {
     pub inner_w: f32,
     pub field_w: f32,
     pub show_avatar: bool,
+    pub pill: scan::PillLayout,
 }
 
 fn material_support_line<'a>(
     note: &'a Option<Note>,
     phase: Phase,
+    checking_label: &'static str,
     caps_lock: bool,
     palette: &MandaraPalette,
 ) -> Option<(&'a str, Color)> {
@@ -232,7 +236,7 @@ fn material_support_line<'a>(
             ),
         )),
         Some(Note::Info(m)) => Some((m.as_str(), palette.on_surface_variant)),
-        None if phase == Phase::Checking => Some((t("Checking…"), palette.on_surface_variant)),
+        None if phase == Phase::Checking => Some((checking_label, palette.on_surface_variant)),
         None if caps_lock => Some((t("Caps Lock is on"), palette.warning_amber)),
         None => None,
     }
@@ -259,6 +263,7 @@ impl LockScreen {
             let tonal = Tonal::of(&self.palette);
             self.draw_material_avatar(pm, &layout, alpha, &tonal);
             self.draw_material_auth(info, pm, now, &layout, alpha, &tonal);
+            self.draw_floating_pill(pm, layout.pill, s, alpha);
         }
         if self.demo {
             paint::fade(pm, presence);
@@ -360,6 +365,7 @@ impl LockScreen {
         let fh_px = FIELD_H * unit;
         let inner_w = card_w - 2.0 * pad;
         let field_w = inner_w - fh_px - BUTTON_GAP * unit;
+        let pill = self.floating_pill_layout(fw, fh, lift, unit, 0.0, card_y, field_y, None);
         Some(MaterialLayout {
             unit,
             cx,
@@ -371,6 +377,7 @@ impl LockScreen {
             inner_w,
             field_w,
             show_avatar: avatar,
+            pill,
         })
     }
 
@@ -489,43 +496,74 @@ impl LockScreen {
         // The button: tonal with a padlock while empty, filled with an arrow
         // once there is something to send; it squares off and shows the
         // loading indicator while checking, then a check.
+        let p = &self.palette;
         let busy = self.phase != Phase::Idle;
         let filled = n > 0 || busy;
         let radius = buttons::icon_radius(ButtonDesign::Expressive, fh_px, self.morph.value() / MORPH_CHECKING);
-        let (bg, ink) = if filled {
-            (self.palette.primary, self.palette.on_primary)
+        let match_tint = self.scan.match_tint();
+        let miss_pulse = self.scan.miss_pulse();
+        let is_matched = self.scan.state() == scan::ScanState::Matched;
+        let is_biometric_scanning = self.is_biometric_scanning();
+        let ignite = scan::badge_ignite(self.scan.open());
+        let (bg, ink) = if is_matched || match_tint > scan::ACTIVE_EPSILON {
+            let bg = scan::mix_match_color(p.primary, p, match_tint);
+            (bg, scan::match_ink(bg, p.on_primary, p, match_tint))
+        } else if is_biometric_scanning {
+            let bg = tonal.secondary_container.mix(p.primary, ignite);
+            let preferred = tonal.on_secondary_container.mix(p.on_primary, ignite);
+            (bg, scan::contrast_ink(bg, preferred, p))
+        } else if filled {
+            (p.primary, p.on_primary)
+        } else if miss_pulse > scan::ACTIVE_EPSILON {
+            let bg = scan::mix_miss_color(tonal.secondary_container, p, miss_pulse);
+            (bg, scan::contrast_ink(bg, tonal.on_secondary_container, p))
         } else {
             (tonal.secondary_container, tonal.on_secondary_container)
         };
+        let scan_ctx = scan::PaintCtx { palette: p, alpha, scale: s, reduced_motion: self.look.reduced_motion };
         paint::fill(pm, &paint::rounded_rect(button_x, y, fh_px, fh_px, radius), &paint::solid(bg, alpha));
-        let (bx, by, br) = (button_x + fh_px / 2.0, y + fh_px / 2.0, fh_px * 0.22);
-        match self.phase {
-            Phase::Checking => {
-                // Material's loading indicator: a soft cookie turning as
-                // it breathes (still with reduced motion).
-                let t = if self.look.reduced_motion { 0.0 } else { self.spinner_elapsed };
-                let side = br * 2.6 * (LOADER_REST + (1.0 - LOADER_REST) * ((t * LOADER_BREATH).sin() * 0.5 + 0.5));
-                if let Some(path) = Symbol::Cookie6.skia_path() {
-                    let turn = tiny_skia::Transform::from_row(side, 0.0, 0.0, side, bx - side / 2.0, by - side / 2.0)
-                        .post_concat(tiny_skia::Transform::from_rotate_at((t * LOADER_TURN).to_degrees(), bx, by));
-                    pm.fill_path(path, &paint::solid(ink, alpha), tiny_skia::FillRule::Winding, turn, None);
-                }
+        let (bx, by, br) = (button_x + fh_px / 2.0, y + fh_px / 2.0, fh_px * BUTTON_GLYPH_RATIO);
+        if is_biometric_scanning {
+            if ignite < 1.0 - scan::ACTIVE_EPSILON {
+                super::draw_padlock(pm, bx, by, br * BUTTON_PADLOCK_SCALE, ink, alpha * (1.0 - ignite), s);
             }
-            Phase::Unlocking => super::draw_check(pm, bx, by, br, ink, alpha, s),
-            Phase::Idle if filled => {
-                if self.rtl {
-                    draw_arrow_back(pm, bx, by, br, ink, alpha, s);
-                } else {
-                    super::draw_arrow(pm, bx, by, br, ink, alpha, s);
-                }
+            self.scan.draw_quiet_badge_dot(pm, (bx, by), br, ink, &scan_ctx);
+        } else if is_matched {
+            let progress = self.scan.check_progress();
+            self.scan.draw_quiet_badge_dot(pm, (bx, by), br, ink, &scan_ctx);
+            if progress > scan::PILL_VISIBLE_EPSILON {
+                scan::draw_progressive_check(pm, (bx, by), br, progress, ink, &scan_ctx);
             }
-            Phase::Idle => super::draw_padlock(pm, bx, by, br * 1.1, ink, alpha, s),
+        } else {
+            match self.phase {
+                Phase::Checking => {
+                    // Material's loading indicator: a soft cookie turning as
+                    // it breathes (still with reduced motion).
+                    let t = if self.look.reduced_motion { 0.0 } else { self.spinner_elapsed };
+                    let side = br * 2.6 * (LOADER_REST + (1.0 - LOADER_REST) * ((t * LOADER_BREATH).sin() * 0.5 + 0.5));
+                    if let Some(path) = Symbol::Cookie6.skia_path() {
+                        let turn = tiny_skia::Transform::from_row(side, 0.0, 0.0, side, bx - side / 2.0, by - side / 2.0)
+                            .post_concat(tiny_skia::Transform::from_rotate_at((t * LOADER_TURN).to_degrees(), bx, by));
+                        pm.fill_path(path, &paint::solid(ink, alpha), tiny_skia::FillRule::Winding, turn, None);
+                    }
+                }
+                Phase::Unlocking => scan::draw_progressive_check(pm, (bx, by), br, 1.0, ink, &scan_ctx),
+                Phase::Idle if filled => {
+                    if self.rtl {
+                        draw_arrow_back(pm, bx, by, br, ink, alpha, s);
+                    } else {
+                        super::draw_arrow(pm, bx, by, br, ink, alpha, s);
+                    }
+                }
+                Phase::Idle => super::draw_padlock(pm, bx, by, br * BUTTON_PADLOCK_SCALE, ink, alpha, s),
+            }
         }
 
         // Supporting text under the field, from its start edge.
         let sy = y + fh_px + 6.0 * unit;
+        let checking_label = self.checking_label();
         let Self { fonts, text, palette, note, phase, keyboard, rtl, .. } = self;
-        if let Some((raw, ink)) = material_support_line(note, *phase, keyboard.caps_lock, palette) {
+        if let Some((raw, ink)) = material_support_line(note, *phase, checking_label, keyboard.caps_lock, palette) {
             let support = Font { family: &fonts.ui, size: SUPPORT_SIZE * unit, weight: 500, tabular: false, tracking: 0.0 };
             let support_room = (inner_w - FIELD_PAD * unit).max(unit);
             let shown = text.shortened_cow(raw, &support, support_room);
@@ -600,9 +638,10 @@ impl LockScreen {
         let field_l = field_x + FIELD_PAD * unit;
         let field_r = field_x + layout.field_w - FIELD_PAD * unit;
         let sy = layout.field_y + layout.fh_px + 6.0 * unit;
+        let checking_label = self.checking_label();
         {
             let Self { fonts, text, palette, note, phase, keyboard, rtl, .. } = self;
-            if let Some((raw, _)) = material_support_line(note, *phase, keyboard.caps_lock, palette) {
+            if let Some((raw, _)) = material_support_line(note, *phase, checking_label, keyboard.caps_lock, palette) {
                 let support = Font { family: &fonts.ui, size: SUPPORT_SIZE * unit, weight: 500, tabular: false, tracking: 0.0 };
                 let support_room = (layout.inner_w - FIELD_PAD * unit).max(unit);
                 let shown = text.shortened_cow(raw, &support, support_room);
@@ -624,7 +663,8 @@ impl LockScreen {
             (DamageRect::EMPTY, None, false)
         };
 
-        (cache::DynamicRegions { auth, avatar, avatar_dirty }, pose)
+        let pill = self.scan.pill_bounds(layout.pill, (w, h));
+        (cache::DynamicRegions { auth, avatar, avatar_dirty, pill }, pose)
     }
 
     /// Weather, the track playing and the notification count as tonal

@@ -88,6 +88,7 @@ pub(super) struct RestingPillPatch {
 pub(super) struct StaticPatches {
     pub auth_bg: Patch,
     pub avatar_bg: Option<Patch>,
+    pub pill_bg: Option<Patch>,
     pub resting_pill: Option<RestingPillPatch>,
 }
 
@@ -96,6 +97,7 @@ impl StaticPatches {
         list.as_slice().iter().all(|&r| {
             self.auth_bg.rect.contains(r)
                 || self.avatar_bg.as_ref().is_some_and(|p| p.rect.contains(r))
+                || self.pill_bg.as_ref().is_some_and(|p| p.rect.contains(r))
         })
     }
 
@@ -107,6 +109,10 @@ impl StaticPatches {
                 && avatar.rect.contains(r)
             {
                 avatar.blit_clipped(dst, r);
+            } else if let Some(pill) = &self.pill_bg
+                && pill.rect.contains(r)
+            {
+                pill.blit_clipped(dst, r);
             }
         }
     }
@@ -115,6 +121,7 @@ impl StaticPatches {
     pub(super) fn approx_bytes(&self) -> usize {
         self.auth_bg.approx_bytes()
             + self.avatar_bg.as_ref().map_or(0, Patch::approx_bytes)
+            + self.pill_bg.as_ref().map_or(0, Patch::approx_bytes)
             + self
                 .resting_pill
                 .as_ref()
@@ -247,6 +254,7 @@ pub(super) struct DynamicRegions {
     pub auth: DamageRect,
     pub avatar: DamageRect,
     pub avatar_dirty: bool,
+    pub pill: DamageRect,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -255,6 +263,7 @@ pub(super) struct FramePlan {
     pub paint_list: DamageList,
     pub draw_auth: bool,
     pub draw_avatar: bool,
+    pub draw_pill: bool,
 }
 
 impl DynamicRegions {
@@ -262,13 +271,16 @@ impl DynamicRegions {
         self,
         prev_auth: DamageRect,
         prev_avatar: DamageRect,
+        prev_pill: DamageRect,
         repair: &DamageList,
         (width, height): (u32, u32),
     ) -> FramePlan {
         let auth = self.auth.clamp(width, height);
         let avatar = self.avatar.clamp(width, height);
+        let pill = self.pill.clamp(width, height);
         let prev_auth = prev_auth.clamp(width, height);
         let prev_avatar = prev_avatar.clamp(width, height);
+        let prev_pill = prev_pill.clamp(width, height);
         let clamped_repair = repair.clamp(width, height);
 
         let mut current_damage = DamageList::EMPTY;
@@ -277,6 +289,10 @@ impl DynamicRegions {
         if avatar_changed {
             current_damage.push(avatar.union(prev_avatar).clamp(width, height));
         }
+        let pill_damage = pill.union(prev_pill).clamp(width, height);
+        if !pill_damage.is_empty() {
+            current_damage.push(pill_damage);
+        }
 
         loop {
             let mut paint_list = current_damage;
@@ -284,6 +300,7 @@ impl DynamicRegions {
 
             let draw_auth = !auth.is_empty() && paint_list.intersects_rect(auth);
             let draw_avatar = !avatar.is_empty() && (avatar_changed || paint_list.intersects_rect(avatar));
+            let draw_pill = !pill.is_empty() && paint_list.intersects_rect(pill);
 
             let mut expanded = false;
             if draw_auth && !paint_list.contains_rect(auth) {
@@ -294,12 +311,17 @@ impl DynamicRegions {
                 current_damage.push(avatar);
                 expanded = true;
             }
+            if draw_pill && !paint_list.contains_rect(pill) {
+                current_damage.push(pill);
+                expanded = true;
+            }
             if !expanded {
                 return FramePlan {
                     current_damage,
                     paint_list,
                     draw_auth,
                     draw_avatar,
+                    draw_pill,
                 };
             }
         }
@@ -334,6 +356,7 @@ pub(super) struct OutputScene {
     pub prev_auth_rect: DamageRect,
     pub prev_avatar_rect: DamageRect,
     pub prev_avatar_pose: Option<(u32, u32)>,
+    pub prev_pill_rect: DamageRect,
     pub last_used: u64,
 }
 
@@ -435,10 +458,12 @@ mod tests {
             auth,
             avatar,
             avatar_dirty: false,
+            pill: DamageRect::EMPTY,
         }
-        .plan_frame(auth, avatar, &DamageList::EMPTY, bounds);
+        .plan_frame(auth, avatar, DamageRect::EMPTY, &DamageList::EMPTY, bounds);
         assert!(settled_avatar.draw_auth);
         assert!(!settled_avatar.draw_avatar);
+        assert!(!settled_avatar.draw_pill);
         assert_eq!(settled_avatar.current_damage.as_slice(), &[auth]);
         assert_eq!(settled_avatar.paint_list.as_slice(), &[auth]);
 
@@ -446,14 +471,30 @@ mod tests {
             auth,
             avatar,
             avatar_dirty: true,
+            pill: DamageRect::EMPTY,
         }
-        .plan_frame(auth, avatar, &DamageList::EMPTY, bounds);
+        .plan_frame(auth, avatar, DamageRect::EMPTY, &DamageList::EMPTY, bounds);
         assert!(spinning_avatar.draw_auth);
         assert!(spinning_avatar.draw_avatar);
+        assert!(!spinning_avatar.draw_pill);
         assert_eq!(spinning_avatar.current_damage.as_slice().len(), 2);
         assert!(spinning_avatar.current_damage.contains_rect(auth));
         assert!(spinning_avatar.current_damage.contains_rect(avatar));
         assert!(spinning_avatar.current_damage.total_area() == auth.area() + avatar.area());
+
+        let pill = DamageRect::new(560, 16, 160, 72);
+        let with_pill = DynamicRegions {
+            auth,
+            avatar,
+            avatar_dirty: false,
+            pill,
+        }
+        .plan_frame(auth, avatar, pill, &DamageList::EMPTY, bounds);
+        assert!(with_pill.draw_auth);
+        assert!(!with_pill.draw_avatar);
+        assert!(with_pill.draw_pill);
+        assert_eq!(with_pill.current_damage.as_slice().len(), 2);
+        assert_eq!(with_pill.current_damage.total_area(), auth.area() + pill.area());
     }
 
     #[test]
@@ -464,15 +505,18 @@ mod tests {
         }
         let auth_env = DamageRect::new(4, 36, 40, 20);
         let avatar_env = DamageRect::new(20, 4, 16, 16);
+        let pill_env = DamageRect::new(42, 4, 18, 12);
         let patches = StaticPatches {
             auth_bg: Patch::capture(&src.as_mut(), auth_env).unwrap(),
             avatar_bg: Some(Patch::capture(&src.as_mut(), avatar_env).unwrap()),
+            pill_bg: Some(Patch::capture(&src.as_mut(), pill_env).unwrap()),
             resting_pill: None,
         };
 
         let mut ok_list = DamageList::EMPTY;
         ok_list.push(DamageRect::new(8, 40, 20, 12));
         ok_list.push(DamageRect::new(22, 6, 12, 12));
+        ok_list.push(DamageRect::new(44, 6, 14, 8));
         assert!(patches.covers_all(&ok_list));
 
         let mut dst = Pixmap::new(64, 64).unwrap();
@@ -495,6 +539,7 @@ mod tests {
         let bounds = (1000, 1000);
         let auth = DamageRect::new(400, 800, 100, 50);
         let avatar = DamageRect::new(200, 100, 80, 80);
+        let pill = DamageRect::new(460, 18, 80, 40);
 
         let mut repair = DamageList::EMPTY;
         repair.push(DamageRect::new(260, 120, 40, 40));
@@ -507,16 +552,19 @@ mod tests {
             auth,
             avatar,
             avatar_dirty: false,
+            pill,
         }
-        .plan_frame(auth, avatar, &repair, bounds);
+        .plan_frame(auth, avatar, DamageRect::EMPTY, &repair, bounds);
 
         let mut canonical = plan.current_damage;
         canonical.extend(&repair.clamp(bounds.0, bounds.1));
 
         assert!(plan.draw_auth);
         assert!(plan.draw_avatar);
+        assert!(plan.draw_pill);
         assert!(plan.paint_list.contains_rect(auth));
         assert!(plan.paint_list.contains_rect(avatar));
+        assert!(plan.paint_list.contains_rect(pill));
         assert_eq!(plan.paint_list, canonical);
     }
 }

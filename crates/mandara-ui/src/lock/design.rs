@@ -11,11 +11,11 @@ use std::time::Instant;
 use tiny_skia::PixmapMut;
 
 /// Below 3:2 the paired compositions stack to keep credentials readable.
-const SPLIT_ASPECT: f32 = 1.5;
+pub(super) const SPLIT_ASPECT: f32 = 1.5;
 /// Shared inset and panel height at the reference resolution.
 const INSET: f32 = 120.0;
 const PANEL_HEIGHT: f32 = 270.0;
-const PANEL_PAD: f32 = 32.0;
+pub(super) const PANEL_PAD: f32 = 32.0;
 /// The editorial baseline, matching Meridian's login screen.
 const HORIZON: f32 = 0.618;
 /// Hairline grid pitch and opacity; decoration is static, with no timer.
@@ -192,6 +192,12 @@ impl LockScreen {
         let clock_height = if stacked { line_h * 2.0 } else { line_h };
         // The radius of the Chrome Halo's ring.
         let halo = clock_size * HALO_RATIO / 2.0;
+        let ring_cy = clock_y + line_h / 2.0;
+        let halo_geom = (design == LockDesign::ChromeHalo && !wide).then_some((
+            ring_cy - (halo + PANEL_PAD * unit / 2.0),
+            ring_cy - halo,
+            clock_y,
+        ));
         match design {
             LockDesign::Ghostline => {
                 let mut x = GRID * unit;
@@ -254,7 +260,8 @@ impl LockScreen {
             }
             _ => {}
         }
-        if design != LockDesign::Meridian {
+        let has_info = !self.look.info_parts().is_empty();
+        let top_obstacle_y = if design != LockDesign::Meridian {
             if stacked && let Some((hours, minutes)) = time.split_once(':') {
                 self.draw_clock_text(pm, hours, &font, clock_x, clock_y + lift, p.on_surface, alpha, false);
                 self.draw_clock_text(pm, minutes, &font, clock_x, clock_y + line_h + lift, p.primary, alpha, true);
@@ -314,6 +321,22 @@ impl LockScreen {
                     );
                 }
             }
+            if wide && matches!(design, LockDesign::Ghostline | LockDesign::ChromeHalo) {
+                PANEL_PAD * unit
+            } else {
+                let text_bottom = if has_info {
+                    info_y + super::INFO_TEXT * unit * 1.6
+                } else if date.is_some() {
+                    info_y
+                } else {
+                    clock_y + clock_height + lift
+                };
+                if design == LockDesign::ChromeHalo {
+                    text_bottom.max(ring_cy + halo + PANEL_PAD * unit / 2.0)
+                } else {
+                    text_bottom
+                }
+            }
         } else {
             let vast = Font {
                 size: clock_size * HALO_RATIO,
@@ -321,17 +344,25 @@ impl LockScreen {
             };
             self.draw_clock_text(pm, &time, &vast, w / 2.0, h * HORIZON, p.on_surface, alpha * 0.075, false);
             self.draw_date(pm, date, w / 2.0, PANEL_PAD * unit, alpha, unit);
+            let info_y = (PANEL_PAD + DATE_SIZE * DATE_LINE) * unit;
             self.draw_info(
                 pm,
                 w / 2.0,
-                (PANEL_PAD + DATE_SIZE * DATE_LINE) * unit,
+                info_y,
                 alpha,
                 unit,
                 f32::INFINITY,
             );
-        }
+            if has_info {
+                info_y + super::INFO_TEXT * unit * 1.6
+            } else if date.is_some() {
+                info_y
+            } else {
+                PANEL_PAD * unit
+            }
+        };
         if info.focused {
-            let lower = self.lower_layout(w, h, layout.cx, lift, info.scale, unit);
+            let lower = self.lower_layout(w, h, layout.cx, lift, info.scale, unit, top_obstacle_y, halo_geom);
             self.draw_lower_static(pm, &lower, alpha, battery);
             Some(lower)
         } else {
@@ -350,6 +381,7 @@ impl LockScreen {
     ) {
         if let Some(lower) = self.draw_design_static(info, pm, (lift, alpha), clock_text, battery) {
             self.draw_lower_dynamic(pm, now, &lower, alpha, None);
+            self.draw_floating_pill(pm, lower.pill, info.scale, alpha);
         }
         if self.demo {
             paint::fade(pm, presence);
