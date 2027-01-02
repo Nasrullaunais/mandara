@@ -208,14 +208,15 @@ impl LockScreen {
     pub(super) fn draw_material(&mut self, info: &SurfaceInfo, pm: &mut PixmapMut<'_>, now: Instant) {
         let s = info.scale;
         let (fw, fh) = (pm.width() as f32, pm.height() as f32);
-        let cx = fw / 2.0;
+        let (fg_dx, fg_dy) = self.foreground_parallax(s);
+        let cx = fw / 2.0 + fg_dx;
         let p = self.palette.clone();
         let tonal = Tonal::of(&p);
         let reveal = self.reveal.value().clamp(0.0, 1.2);
         let exit = self.exit.value().clamp(0.0, 1.0);
         let presence = (reveal.min(1.0) * (1.0 - exit)).clamp(0.0, 1.0);
         let alpha = if self.demo { 1.0 } else { presence };
-        let lift = (1.0 - reveal) * 28.0 * s - exit * 22.0 * s;
+        let lift = (1.0 - reveal) * 28.0 * s - exit * 22.0 * s + fg_dy;
         let unit = L::scale(info.height as f32) * s;
 
         // Date over a big stacked clock: hours in a tone of the accent,

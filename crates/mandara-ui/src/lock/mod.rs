@@ -39,6 +39,7 @@ mod design;
 pub mod paint;
 pub mod pam;
 pub mod pam_inspect;
+pub mod parallax;
 mod wake;
 #[cfg(target_os = "linux")]
 mod adopt;
@@ -614,7 +615,7 @@ pub struct LockScreen {
     avatar: Option<Pixmap>,
     wallpaper: Option<Pixmap>,
     wallpaper_rx: Option<std::sync::mpsc::Receiver<LoadedWallpaper>>,
-    backgrounds: HashMap<(u32, u32), Pixmap>,
+    backgrounds: HashMap<(u32, u32, u32), Pixmap>,
     text: TextPainter,
     auth: AuthWorker,
     /// What is typed; [`Zeroizing`] wipes it when the screen goes away too.
@@ -663,6 +664,7 @@ pub struct LockScreen {
     /// scalloped) and its turn from keystrokes (radians).
     morph: SpringValue<f32>,
     spin: SpringValue<f32>,
+    parallax: parallax::ParallaxRig,
     /// How light the wallpaper's top half is (Material You only): a light
     /// one gets a deeper scrim so the clock stays readable.
     wallpaper_luma: Option<f32>,
@@ -766,6 +768,7 @@ impl LockScreen {
             user,
             morph: SpringValue::new(0.0, material::spring(crate::components::motion::Feel::DefaultSpatial)),
             spin: SpringValue::new(0.0, material::spring(crate::components::motion::Feel::FastSpatial)),
+            parallax: parallax::ParallaxRig::new(),
             wallpaper_luma: None,
             soft_alpha: 0.0,
             wake: wake::WakeGuard::new(),
@@ -1079,20 +1082,23 @@ impl LockScreen {
         (time, Some(if pm { "PM".into() } else { "AM".into() }))
     }
 
-    /// The scrimmed, blurred wallpaper (or palette glow field) for one
-    /// surface size, with anti-banding grain. Cached per size.
-    fn background(&mut self, w: u32, h: u32) -> &Pixmap {
+    pub(super) fn foreground_parallax(&self, scale: f32) -> (f32, f32) {
+        self.parallax.offset(parallax::depth::FOREGROUND, self.look.cfg.parallax(), scale, self.look.reduced_motion)
+    }
+
+    fn background(&mut self, w: u32, h: u32, pad: u32) -> &Pixmap {
         let palette = &self.palette;
         let wallpaper = &self.wallpaper;
         let solid = self.look.cfg.background == mandara_config::desktop::LockBackground::Color;
         let design = self.look.cfg.design;
         let dim = self.look.cfg.dim.clamp(0.0, 1.0);
         let extra = material::extra_scrim(self.wallpaper_luma.filter(|_| self.look.cfg.design == mandara_config::desktop::LockDesign::MaterialYou));
-        self.backgrounds.entry((w, h)).or_insert_with(|| {
+        self.backgrounds.entry((w, h, pad)).or_insert_with(|| {
             let backdrop = design.tokens().and_then(|tokens| Color::from_hex(tokens.backdrop).ok()).unwrap_or(palette.surface_dim);
-            // Sizes are clamped to ≥ 1 px, for which `Pixmap::new` cannot fail.
-            let mut pm = Pixmap::new(w.max(1), h.max(1)).expect("non-empty surface");
-            let (fw, fh) = (w as f32, h as f32);
+            let pw = w.saturating_add(pad.saturating_mul(2)).max(1);
+            let ph = h.saturating_add(pad.saturating_mul(2)).max(1);
+            let mut pm = Pixmap::new(pw, ph).expect("non-empty surface");
+            let (fw, fh) = (pw as f32, ph as f32);
             {
                 let mut m = pm.as_mut();
                 m.fill(paint::skia(backdrop, 1.0));
@@ -1266,6 +1272,12 @@ impl LockApp for LockScreen {
         self.in_grace();
     }
 
+    fn pointer_move(&mut self, pos: Option<(f32, f32)>) {
+        if self.parallax.set_target(pos, self.look.cfg.parallax(), self.look.reduced_motion) {
+            self.dirty = true;
+        }
+    }
+
     fn display_power(&mut self, power: DisplayPower) {
         let event = match power {
             DisplayPower::Off => wake::WakeEvent::DisplayOff,
@@ -1337,6 +1349,7 @@ impl LockApp for LockScreen {
         for s in [&mut self.reveal, &mut self.shake, &mut self.exit, &mut self.flash, &mut self.morph, &mut self.spin] {
             moving |= s.step(dt);
         }
+        moving |= self.parallax.advance(dt, self.look.cfg.parallax(), self.look.reduced_motion);
         let animate = self.animate_symbols();
         let symbol_window = match self.look.cfg.password_symbols {
             mandara_config::desktop::PasswordSymbols::ShapesToDots => symbols::morph_window(self.look.password_shape_hold()),
@@ -1408,18 +1421,20 @@ impl LockApp for LockScreen {
             apply_soft_tint(pm, self.soft_alpha);
             return;
         }
-        let bg = self.background(w, h);
-        pm.data_mut().copy_from_slice(bg.data());
+        let strength = self.look.cfg.parallax();
+        let pad = parallax::ParallaxRig::overscan_px(strength, s, self.look.reduced_motion);
+        let (bg_dx, bg_dy) = self.parallax.offset(parallax::depth::BACKDROP, strength, s, self.look.reduced_motion);
+        let (fg_dx, fg_dy) = self.foreground_parallax(s);
+        let bg = self.background(w, h, pad);
+        parallax::blit_overscanned(pm, bg, pad, bg_dx, bg_dy);
         let p = self.palette.clone();
         let (fw, fh) = (w as f32, h as f32);
-        let cx = fw / 2.0;
+        let cx = fw / 2.0 + fg_dx;
         let reveal = self.reveal.value().clamp(0.0, 1.2);
         let exit = self.exit.value().clamp(0.0, 1.0);
         let presence = (reveal.min(1.0) * (1.0 - exit)).clamp(0.0, 1.0);
-        // In the demo the whole surface fades (the desktop shows through);
-        // a real lock keeps its opaque backdrop and fades only the content.
         let alpha = if self.demo { 1.0 } else { presence };
-        let lift = (1.0 - reveal) * 28.0 * s - exit * 22.0 * s;
+        let lift = (1.0 - reveal) * 28.0 * s - exit * 22.0 * s + fg_dy;
         let logical_h = info.height as f32;
 
         // Clock + date.
@@ -2551,7 +2566,7 @@ mod tests {
             s.wallpaper = Some(picture(left, right));
             let hint = s.palette.on_surface_variant;
             let ink = hint.to_srgba();
-            let pm = s.background(640, 360).clone();
+            let pm = s.background(640, 360, 0).clone();
             for (x, y) in [(60, 215), (320, 215), (600, 215), (320, 20), (320, 345)] {
                 let c = pm.pixel(x, y).unwrap();
                 // The hint is drawn see-through; blend it in sRGB as painted.
@@ -3910,6 +3925,111 @@ mod tests {
         }
     }
 
-    /// A title with its performers, longer than any screen is wide.
     const LONG_TRACK: &str = "Symphony No. 9 in D minor, Op. 125 “Choral”: IV. Presto, Allegro ma non troppo, Allegro assai vivace, alla marcia — Alexandria Philharmonic Orchestra and Choir";
+
+    #[test]
+    fn pointer_parallax_wakes_animates_and_returns_to_idle_sleep() {
+        let mut s = screen(false);
+        s.reveal.snap_to(1.0);
+        s.animating = false;
+        s.dirty = false;
+        let t0 = Instant::now();
+        s.update(t0);
+        assert!(!s.animating);
+
+        s.pointer_move(Some((0.75, -0.5)));
+        assert!(s.needs_redraw());
+        s.update(t0 + Duration::from_millis(8));
+        assert!(s.animating);
+        assert_eq!(s.next_wakeup(t0 + Duration::from_millis(8)), ANIMATION_TICK);
+
+        let mut now = t0 + Duration::from_millis(8);
+        let mut steps = 0u32;
+        while s.animating {
+            now += Duration::from_millis(8);
+            s.update(now);
+            steps += 1;
+            assert!(steps < 500, "lock screen parallax never returned to idle");
+        }
+        assert!(s.next_wakeup(now) > ANIMATION_TICK);
+    }
+
+    #[test]
+    fn reduced_motion_keeps_parallax_completely_idle() {
+        let mut s = screen(false);
+        s.look.reduced_motion = true;
+        s.reveal.snap_to(1.0);
+        s.animating = false;
+        s.dirty = false;
+        s.pointer_move(Some((1.0, 1.0)));
+        assert!(!s.needs_redraw());
+        s.update(Instant::now());
+        assert!(!s.animating);
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_lock_screen_full_frame() {
+        let mut wp = Pixmap::new(480, 270).unwrap();
+        for (i, px) in wp.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = (i % 480) as u8;
+            let y = (i / 480) as u8;
+            px.copy_from_slice(&[x.wrapping_mul(2), y.wrapping_mul(3), x ^ y, 255]);
+        }
+
+        for &(label, lw, lh, scale) in &[("1080p @1x", 1920u32, 1080u32, 1.0f32), ("4K @2x", 1920u32, 1080u32, 2.0f32)] {
+            let pw = (lw as f32 * scale).round() as u32;
+            let ph = (lh as f32 * scale).round() as u32;
+            let info = SurfaceInfo { output: "DP-1".into(), width: lw, height: lh, scale, focused: true };
+            let mut pm = Pixmap::new(pw, ph).unwrap();
+
+            for design in [
+                mandara_config::desktop::LockDesign::Mandara,
+                mandara_config::desktop::LockDesign::MaterialYou,
+                mandara_config::desktop::LockDesign::ChromeHalo,
+                mandara_config::desktop::LockDesign::Meridian,
+            ] {
+                let mut results = [0.0f64; 2];
+                let mut p99s = [0.0f64; 2];
+                for (slot, parallax_px) in [0.0f32, 14.0f32].into_iter().enumerate() {
+                    let mut s = screen(false);
+                    s.wallpaper = Some(wp.clone());
+                    s.look.cfg.design = design;
+                    s.look.cfg.parallax = parallax_px;
+                    s.look.snapshot = look::Snapshot { media: None, notifications: 1, weather: Some("24°C".into()) };
+                    s.reveal.snap_to(1.0);
+                    let now = Instant::now();
+                    s.draw(&info, &mut pm.as_mut(), now);
+
+                    const FRAMES: usize = 60;
+                    let mut samples = Vec::with_capacity(FRAMES);
+                    let mut t = now;
+                    for i in 0..FRAMES {
+                        let p = (i as f32 / FRAMES as f32) * 2.0 - 1.0;
+                        s.pointer_move(Some((p, -p * 0.6)));
+                        t += Duration::from_millis(8);
+                        s.update(t);
+                        let start = Instant::now();
+                        s.draw(&info, &mut pm.as_mut(), t);
+                        samples.push(start.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    samples.sort_by(|a, b| a.total_cmp(b));
+                    results[slot] = samples.iter().sum::<f64>() / samples.len() as f64;
+                    p99s[slot] = samples[(samples.len() * 99) / 100];
+                }
+                let pad = parallax::ParallaxRig::overscan_px(14.0, scale, false);
+                let extra_kib = parallax::ParallaxRig::overscan_extra_bytes(pw, ph, pad) as f64 / 1024.0;
+                println!(
+                    "[LOCK-BENCH] {label} | {:12} | off avg={:.2}ms p99={:.2}ms | on(14px) avg={:.2}ms p99={:.2}ms | delta={:+.2}ms | extra_ram={:.1}KiB",
+                    design.id(),
+                    results[0],
+                    p99s[0],
+                    results[1],
+                    p99s[1],
+                    results[1] - results[0],
+                    extra_kib,
+                );
+            }
+        }
+    }
 }

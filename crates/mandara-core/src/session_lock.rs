@@ -111,6 +111,7 @@ pub trait LockApp {
     fn key(&mut self, key: KeyInput);
     /// The pointer moved or a button was pressed (lock grace periods).
     fn pointer_activity(&mut self) {}
+    fn pointer_move(&mut self, _pos: Option<(f32, f32)>) {}
     /// Display power transitioned while the lock screen is active.
     fn display_power(&mut self, _power: DisplayPower) {}
     fn keyboard(&mut self, _state: &KeyboardState) {}
@@ -456,6 +457,8 @@ struct State {
     kb: Keyboard,
     /// Output (global name) whose surface has keyboard focus.
     focus: Option<u32>,
+    pointer_surface: Option<u32>,
+    pending_pointer: Option<Option<(f32, f32)>>,
     phase: LockPhase,
     /// Aggregate display power state (`true` when every reporting output is
     /// off or all outputs are disconnected).
@@ -478,6 +481,22 @@ impl State {
 
     fn surface_mut(&mut self, global: u32) -> Option<&mut LockSurface> {
         self.output_mut(global).and_then(|o| o.surface.as_mut())
+    }
+
+    fn record_pointer_position(&mut self, surface_x: f64, surface_y: f64) {
+        let target = self
+            .pointer_surface
+            .or(self.focus)
+            .or_else(|| self.outputs.first().map(|o| o.global));
+        let dims = target
+            .and_then(|g| self.outputs.iter().find(|o| o.global == g))
+            .and_then(|o| o.surface.as_ref())
+            .map(|s| (s.width, s.height));
+        if let Some((w, h)) = dims
+            && let Some(pos) = normalize_pointer(surface_x, surface_y, w, h)
+        {
+            self.pending_pointer = Some(Some(pos));
+        }
     }
 
     /// Binds a `zwlr_output_power_v1` watcher for `outputs[index]` when the
@@ -765,6 +784,8 @@ fn connect(
         seats: Vec::new(),
         kb: Keyboard { rate: DEFAULT_REPEAT_RATE_HZ, delay: DEFAULT_REPEAT_DELAY_MS, ..Default::default() },
         focus: None,
+        pointer_surface: None,
+        pending_pointer: None,
         phase: LockPhase::Pending,
         displays_off: false,
         pending_display_power: Vec::new(),
@@ -856,6 +877,9 @@ fn drive(
         }
         if std::mem::take(&mut state.pointer_activity) {
             app.pointer_activity();
+        }
+        if let Some(pos) = state.pending_pointer.take() {
+            app.pointer_move(pos);
         }
         for power in std::mem::take(&mut state.pending_display_power) {
             app.display_power(power);
@@ -1037,6 +1061,10 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
                     }
                     if state.focus == Some(name) {
                         state.focus = None;
+                    }
+                    if state.pointer_surface == Some(name) {
+                        state.pointer_surface = None;
+                        state.pending_pointer = Some(None);
                     }
                     state.sync_display_power_after_removal();
                 }
@@ -1243,12 +1271,32 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(state: &mut Self, pointer: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match event {
-            // Hide the cursor over the lock screen.
-            wl_pointer::Event::Enter { serial, .. } => pointer.set_cursor(serial, None, 0, 0),
-            wl_pointer::Event::Motion { .. } | wl_pointer::Event::Button { .. } => state.pointer_activity = true,
+            wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => {
+                pointer.set_cursor(serial, None, 0, 0);
+                state.pointer_surface = surface.data::<u32>().copied();
+                state.record_pointer_position(surface_x, surface_y);
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_surface = None;
+                state.pending_pointer = Some(None);
+            }
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+                state.pointer_activity = true;
+                state.record_pointer_position(surface_x, surface_y);
+            }
+            wl_pointer::Event::Button { .. } => state.pointer_activity = true,
             _ => {}
         }
     }
+}
+
+fn normalize_pointer(surface_x: f64, surface_y: f64, width: u32, height: u32) -> Option<(f32, f32)> {
+    if width == 0 || height == 0 || !surface_x.is_finite() || !surface_y.is_finite() {
+        return None;
+    }
+    let nx = ((surface_x / width as f64) * 2.0 - 1.0).clamp(-1.0, 1.0) as f32;
+    let ny = ((surface_y / height as f64) * 2.0 - 1.0).clamp(-1.0, 1.0) as f32;
+    Some((nx, ny))
 }
 
 impl Dispatch<zwlr_output_power_v1::ZwlrOutputPowerV1, u32> for State {
@@ -1342,6 +1390,17 @@ mod tests {
         assert_eq!(phase, P::Unlocked);
         assert_eq!(actions, vec![A::None, A::UnlockAndDestroy]);
         assert!(phase.is_terminal());
+    }
+
+    #[test]
+    fn normalize_pointer_maps_surface_and_clamps() {
+        assert_eq!(normalize_pointer(0.0, 0.0, 1920, 1080), Some((-1.0, -1.0)));
+        assert_eq!(normalize_pointer(960.0, 540.0, 1920, 1080), Some((0.0, 0.0)));
+        assert_eq!(normalize_pointer(1920.0, 1080.0, 1920, 1080), Some((1.0, 1.0)));
+        assert_eq!(normalize_pointer(-50.0, 2000.0, 1920, 1080), Some((-1.0, 1.0)));
+        assert_eq!(normalize_pointer(100.0, 100.0, 0, 1080), None);
+        assert_eq!(normalize_pointer(f64::NAN, 100.0, 1920, 1080), None);
+        assert_eq!(normalize_pointer(100.0, f64::INFINITY, 1920, 1080), None);
     }
 
     #[test]

@@ -151,15 +151,18 @@ impl LockScreen {
         let tokens = design.tokens().expect("preset design");
         let p = self.palette.clone();
         let (w, h) = (pm.width() as f32, pm.height() as f32);
+        let (fg_dx, _) = self.foreground_parallax(info.scale);
         let unit = L::screen_scale(info.width as f32, info.height as f32) * info.scale;
         let avatar = self.look.cfg.show_avatar && design != LockDesign::Meridian;
-        let layout = layout_for(design, w, h, info.scale, unit, self.rtl, avatar, self.look.cfg.field_width()).expect("preset layout");
+        let mut layout = layout_for(design, w, h, info.scale, unit, self.rtl, avatar, self.look.cfg.field_width()).expect("preset layout");
+        layout.cx += fg_dx;
+        layout.name_x += fg_dx;
         let clock_size = tokens.clock * self.look.cfg.clock_scale() * unit;
         let wide = w >= h * SPLIT_ASPECT;
         let clock_x = if wide && matches!(design, LockDesign::Ghostline | LockDesign::ChromeHalo) {
-            w - layout.cx
+            w - (layout.cx - fg_dx) + fg_dx
         } else {
-            w / 2.0
+            w / 2.0 + fg_dx
         };
         let clock_y = if design == LockDesign::ChromeHalo && !wide {
             clock_size * HALO_RATIO / 2.0

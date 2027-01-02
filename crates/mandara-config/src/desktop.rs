@@ -48,6 +48,8 @@ pub mod defaults {
     /// Radial vignette strength on the lock screen background (0–1) and bounds.
     pub const LOCK_VIGNETTE: f32 = 0.0;
     pub const LOCK_VIGNETTE_RANGE: (f32, f32) = (0.0, 1.0);
+    pub const LOCK_PARALLAX_PX: f32 = 14.0;
+    pub const LOCK_PARALLAX_RANGE: (f32, f32) = (0.0, 48.0);
     /// Hot corner dwell before it fires, ms.
     pub const HOT_CORNER_DELAY_MS: u64 = 120;
     /// Hot corner hit square, logical px.
@@ -497,6 +499,7 @@ pub struct LockConfig {
     pub dim: f32,
     /// Radial darkening around the edges of the lock screen background (0–1).
     pub vignette: f32,
+    pub parallax: f32,
     /// Visual container style for the password field.
     pub field_style: LockFieldStyle,
     /// Password field width at reference 1080p scale, logical px.
@@ -556,6 +559,10 @@ impl LockConfig {
     pub fn vignette(&self) -> f32 {
         self.vignette.clamp(defaults::LOCK_VIGNETTE_RANGE.0, defaults::LOCK_VIGNETTE_RANGE.1)
     }
+
+    pub fn parallax(&self) -> f32 {
+        self.parallax.clamp(defaults::LOCK_PARALLAX_RANGE.0, defaults::LOCK_PARALLAX_RANGE.1)
+    }
 }
 
 impl Default for LockConfig {
@@ -572,6 +579,7 @@ impl Default for LockConfig {
             blur: defaults::LOCK_BLUR_PX,
             dim: defaults::LOCK_DIM,
             vignette: defaults::LOCK_VIGNETTE,
+            parallax: defaults::LOCK_PARALLAX_PX,
             field_style: LockFieldStyle::Glass,
             field_width: defaults::LOCK_FIELD_W_PX,
             avatar_shape: LockAvatarShape::Circle,
